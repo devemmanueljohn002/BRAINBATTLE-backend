@@ -4,6 +4,10 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
 
 url = settings.database_url
+if url.startswith("postgres://"):
+    url = "postgresql+psycopg://" + url.removeprefix("postgres://")
+elif url.startswith("postgresql://"):
+    url = "postgresql+psycopg://" + url.removeprefix("postgresql://")
 connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
 if url.startswith("sqlite:///") and ":memory:" not in url:
     db_path = url.removeprefix("sqlite:///")

@@ -1,7 +1,25 @@
 def test_health_and_authentication_boundary(client):
+    assert client.get("/").json()["status"] == "online"
+    assert client.get("/health").json() == {"status": "healthy"}
+    assert client.get("/health/db").json()["database"] == "connected"
     assert client.get("/healthz").status_code == 200
     response = client.get("/api/v1/admin/overview")
     assert response.status_code == 401
+    invalid = client.post("/api/v1/auth/login", json={"loginId": "missing", "password": "wrong"})
+    assert invalid.status_code == 401
+
+
+def test_production_vercel_origin_is_allowed_for_login(client):
+    response = client.options(
+        "/api/v1/auth/login",
+        headers={
+            "Origin": "https://brainbattle-beige.vercel.app",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "https://brainbattle-beige.vercel.app"
 
 
 def test_admin_student_exam_workflow_and_answer_secrecy(client):

@@ -9,16 +9,23 @@ from app.core.config import settings
 from app.api.v1.router import api_router
 from app.routers.questions import router as question_router
 from starlette.websockets import WebSocket, WebSocketDisconnect
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session as DBSession
 from app.db.session import SessionLocal
 from app.core.security import hash_session_token
 from app.models import Session, User, Role, Examination, Student
 from app.core.time import utcnow
+from app.db.base import Base
+from app.db.session import engine
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception:
+        # Health endpoints remain available so the database failure can be reported clearly.
+        pass
     yield
 
 app = FastAPI(title=settings.app_name, version="1.0.0", lifespan=lifespan,
@@ -43,8 +50,19 @@ async def integrity_error(_request: Request, _exc: IntegrityError):
     return JSONResponse(status_code=409, content={"error": "That value conflicts with an existing record or relationship"})
 
 @app.get("/healthz", tags=["Health"])
-def health():
-    return {"status": "ok", "service": "championship-api"}
+def healthz():
+    return {"status": "ok", "service": "BRAINBATTLE API"}
+
+@app.get("/health/db", tags=["Health"])
+def database_health():
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "healthy", "database": "connected"}
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "database": "unavailable"})
+    finally:
+        db.close()
 
 app.include_router(api_router, prefix=settings.api_v1_prefix)
 
@@ -169,3 +187,18 @@ async def live_competition_socket(websocket: WebSocket, competition_id: str):
     finally:
         live_events.disconnect(competition_id, websocket)
         db.close()
+
+
+@app.get("/")
+def root():
+    return {
+        "status": "online",
+        "service": "BRAINBATTLE API",
+        "message": "BRAINBATTLE backend is running"
+    }
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "healthy"
+    }

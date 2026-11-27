@@ -12,7 +12,12 @@ class Settings(BaseSettings):
     session_days: int = 7
     cookie_secure: bool = False
     cookie_samesite: str = "lax"
-    cors_origins: str = "http://localhost:3000"
+    cors_origins: str = (
+        "http://localhost:3000,"
+        "https://brainbattle-beige.vercel.app,"
+        "https://brainbattle-chap12.vercel.app,"
+        "https://brainbattle-git-main-chap12.vercel.app"
+    )
     admin_login: str | None = None
     admin_password: str | None = None
     legacy_database_url: str | None = None
