@@ -26,7 +26,7 @@ def get_current_user(request: Request, db: DBSession = Depends(get_db)) -> User:
     if user.schoolId and user.role != Role.SUPER_ADMIN:
         from app.models import School
         school = db.get(School, user.schoolId)
-        if not school or school.accessStatus in {"SUSPENDED", "EXPIRED"}:
+        if not school or school.accessStatus in {"PENDING", "REJECTED", "SUSPENDED", "EXPIRED"}:
             raise forbidden("This school account is not currently active")
     return user
 

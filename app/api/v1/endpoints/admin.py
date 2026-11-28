@@ -23,6 +23,7 @@ router = APIRouter(prefix="/admin", tags=["Administration"])
 Admin = Depends(require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN))
 QuizAdmin = Depends(require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN, Role.QUIZ_MANAGER))
 StudentAdmin = Depends(require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN, Role.STUDENT_MANAGER))
+TeacherRegistrationAdmin = Depends(require_roles(Role.SCHOOL_ADMIN))
 
 class InputModel(BaseModel):
     pass
@@ -373,6 +374,9 @@ def update_account_status(user_id: str, data: dict, request: Request, db: DBSess
 async def bulk_import_students(file: UploadFile = File(...), mode: str = Form("preview"),
                                request: Request = None, db: DBSession = Depends(get_db),
                                admin=StudentAdmin):
+    school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
+    if admin.role == Role.SCHOOL_ADMIN and not school_id:
+        raise HTTPException(403, "School account is not assigned to a school")
     if mode not in {"preview", "import"}:
         raise HTTPException(400, "Mode must be preview or import")
     if not file.filename or not file.filename.lower().endswith(".csv"):
@@ -414,13 +418,16 @@ async def bulk_import_students(file: UploadFile = File(...), mode: str = Form("p
             errors.append("Missing class")
         if password and len(password) < 8:
             errors.append("Password must contain at least 8 characters")
-        if db.scalar(select(Student.id).where(Student.studentCode == student_code)):
+        if db.scalar(select(Student.id).where(Student.studentCode == student_code, Student.schoolId == school_id)):
             errors.append("Duplicate student ID")
         if db.scalar(select(User.id).where(User.loginId == username)):
             errors.append("Duplicate username")
         if email and db.scalar(select(User.id).where(func.lower(User.email) == email)):
             errors.append("Duplicate email")
-        class_row = db.scalars(select(SchoolClass).where(or_(SchoolClass.name.ilike(class_name), SchoolClass.id == class_name))).first()
+        class_stmt = select(SchoolClass).where(or_(SchoolClass.name.ilike(class_name), SchoolClass.id == class_name))
+        if admin.role == Role.SCHOOL_ADMIN:
+            class_stmt = class_stmt.where(SchoolClass.schoolId == school_id)
+        class_row = db.scalars(class_stmt).first()
         if not class_row:
             errors.append("Class not found")
         rows.append({
@@ -474,14 +481,14 @@ async def bulk_import_students(file: UploadFile = File(...), mode: str = Form("p
     for row in valid:
         password = row["password"] or random_temporary_password()
         must_change = not bool(row["password"])
-        user = User(loginId=row["username"], email=row["email"],
+        user = User(loginId=row["username"], email=row["email"], schoolId=school_id,
                     passwordHash=hash_password(password), role=Role.STUDENT,
                     mustChangePw=must_change)
         db.add(user)
         db.flush()
         student = Student(userId=user.id, studentCode=row["studentCode"], fullName=row["fullName"],
                           classId=row["classId"], classArm=row["classArm"],
-                          academicSession=row["academicSession"])
+                          academicSession=row["academicSession"], schoolId=school_id)
         db.add(student)
         created.append({
             "studentId": student.id,
@@ -492,16 +499,21 @@ async def bulk_import_students(file: UploadFile = File(...), mode: str = Form("p
         })
     failed = [{**row, "password": None} for row in rows if row["errors"]]
     write_audit(db, "STUDENT_BULK_IMPORT", {"created": len(created), "failed": len(failed)},
-                admin.id, client_ip(request))
+                admin.id, client_ip(request), school_id)
     db.commit()
     return {"successfullyImported": len(created), "failed": len(failed), "created": created, "failedRows": failed}
 
 
 @router.get("/registrations")
-def list_pending_registrations(db: DBSession = Depends(get_db), _admin=StudentAdmin):
-    rows = db.scalars(select(Student).join(Student.user).options(
+def list_pending_registrations(db: DBSession = Depends(get_db), admin=StudentAdmin):
+    stmt = select(Student).join(Student.user).options(
         selectinload(Student.user), selectinload(Student.schoolClass)
-    ).where(User.accountStatus == "PENDING").order_by(User.createdAt)).all()
+    ).where(User.accountStatus == "PENDING").order_by(User.createdAt)
+    if admin.role == Role.SCHOOL_ADMIN:
+        if not admin.schoolId:
+            raise HTTPException(403, "School account is not assigned to a school")
+        stmt = stmt.where(Student.schoolId == admin.schoolId)
+    rows = db.scalars(stmt).all()
     return [{"id": row.id, "studentCode": row.studentCode, "fullName": row.fullName,
              "email": row.user.email, "phone": row.user.phone, "classId": row.classId,
              "className": row.schoolClass.name, "classArm": row.classArm,
@@ -513,13 +525,15 @@ def approve_registration(student_id: str, request: Request, db: DBSession = Depe
     student = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
     if not student:
         raise HTTPException(status_code=404, detail="Registration not found")
+    if admin.role == Role.SCHOOL_ADMIN and student.schoolId != admin.schoolId:
+        raise HTTPException(status_code=404, detail="Registration not found")
     user = student.user
     if user.accountStatus != "PENDING":
         conflict("Registration is no longer pending")
     user.active = True
     user.approved = True
     user.accountStatus = "ACTIVE"
-    write_audit(db, "STUDENT_REGISTRATION_APPROVED", {"studentId": student.id}, admin.id, client_ip(request))
+    write_audit(db, "STUDENT_REGISTRATION_APPROVED", {"studentId": student.id}, admin.id, client_ip(request), student.schoolId)
     db.commit()
     return {"ok": True, "accountStatus": user.accountStatus}
 
@@ -529,25 +543,76 @@ def reject_registration(student_id: str, request: Request, db: DBSession = Depen
     student = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
     if not student:
         raise HTTPException(status_code=404, detail="Registration not found")
+    if admin.role == Role.SCHOOL_ADMIN and student.schoolId != admin.schoolId:
+        raise HTTPException(status_code=404, detail="Registration not found")
     user = student.user
     if user.accountStatus != "PENDING":
         conflict("Registration is no longer pending")
     user.active = False
     user.approved = False
     user.accountStatus = "REJECTED"
-    write_audit(db, "STUDENT_REGISTRATION_REJECTED", {"studentId": student.id}, admin.id, client_ip(request))
+    write_audit(db, "STUDENT_REGISTRATION_REJECTED", {"studentId": student.id}, admin.id, client_ip(request), student.schoolId)
     db.commit()
     return {"ok": True, "accountStatus": user.accountStatus}
+
+@router.get("/teacher-registrations")
+def list_teacher_registrations(db: DBSession = Depends(get_db), admin=TeacherRegistrationAdmin):
+    if not admin.schoolId:
+        raise HTTPException(403, "School account is not assigned to a school")
+    rows = db.scalars(select(Teacher).join(Teacher.user).options(selectinload(Teacher.user)).where(
+        Teacher.schoolId == admin.schoolId, User.accountStatus == "PENDING"
+    ).order_by(User.createdAt)).all()
+    return [{
+        "id": row.id, "fullName": row.fullName, "email": row.user.email, "phone": row.user.phone,
+        "department": row.department, "subjects": row.subjects or [], "createdAt": row.user.createdAt,
+    } for row in rows]
+
+@router.post("/teacher-registrations/{teacher_id}/approve")
+def approve_teacher_registration(teacher_id: str, request: Request, db: DBSession = Depends(get_db),
+                                admin=TeacherRegistrationAdmin):
+    teacher = db.scalar(select(Teacher).options(selectinload(Teacher.user)).where(
+        Teacher.id == teacher_id, Teacher.schoolId == admin.schoolId
+    ))
+    if not teacher or teacher.user.accountStatus != "PENDING":
+        raise HTTPException(404, "Registration not found")
+    teacher.user.active = True
+    teacher.user.approved = True
+    teacher.user.accountStatus = "ACTIVE"
+    write_audit(db, "TEACHER_REGISTRATION_APPROVED", {"teacherId": teacher.id}, admin.id,
+                client_ip(request), teacher.schoolId)
+    db.commit()
+    return {"ok": True, "accountStatus": "ACTIVE"}
+
+@router.post("/teacher-registrations/{teacher_id}/reject")
+def reject_teacher_registration(teacher_id: str, request: Request, db: DBSession = Depends(get_db),
+                                admin=TeacherRegistrationAdmin):
+    teacher = db.scalar(select(Teacher).options(selectinload(Teacher.user)).where(
+        Teacher.id == teacher_id, Teacher.schoolId == admin.schoolId
+    ))
+    if not teacher or teacher.user.accountStatus != "PENDING":
+        raise HTTPException(404, "Registration not found")
+    teacher.user.active = False
+    teacher.user.approved = False
+    teacher.user.accountStatus = "REJECTED"
+    db.query(LoginSession).filter(LoginSession.userId == teacher.userId).delete(synchronize_session=False)
+    write_audit(db, "TEACHER_REGISTRATION_REJECTED", {"teacherId": teacher.id}, admin.id,
+                client_ip(request), teacher.schoolId)
+    db.commit()
+    return {"ok": True, "accountStatus": "REJECTED"}
 
 
 @router.get("/teachers")
 def list_teachers(db: DBSession = Depends(get_db), admin=Admin):
     stmt = select(Teacher).options(selectinload(Teacher.user), selectinload(Teacher.classes)).order_by(Teacher.fullName)
     if admin.role == Role.SCHOOL_ADMIN:
+        if not admin.schoolId:
+            raise HTTPException(403, "School account is not assigned to a school")
         stmt = stmt.where(Teacher.schoolId == admin.schoolId)
     rows = db.scalars(stmt).all()
     return [{"id": row.id, "userId": row.userId, "fullName": row.fullName, "loginId": row.user.loginId,
-             "active": row.user.active, "classes": [{"id": c.id, "name": c.name} for c in row.classes]} for row in rows]
+             "email": row.user.email, "active": row.user.active, "accountStatus": row.user.accountStatus,
+             "department": row.department, "subjects": row.subjects or [],
+             "classes": [{"id": c.id, "name": c.name} for c in row.classes]} for row in rows]
 
 @router.post("/teachers", status_code=201)
 def create_teacher(data: TeacherCreate, request: Request, db: DBSession = Depends(get_db), admin=Admin):
@@ -556,6 +621,8 @@ def create_teacher(data: TeacherCreate, request: Request, db: DBSession = Depend
     if db.scalar(select(User).where(User.loginId == login_id)): conflict("Login ID already exists")
     password = data.password or random_temporary_password()
     school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
+    if admin.role == Role.SCHOOL_ADMIN and not school_id:
+        raise HTTPException(403, "School account is not assigned to a school")
     user = User(loginId=login_id, passwordHash=hash_password(password), role=Role.TEACHER,
                 schoolId=school_id, mustChangePw=data.password is None)
     db.add(user); db.flush()
@@ -738,6 +805,8 @@ def list_students(q: str = "", classId: str = "", sort: Literal["fullName", "stu
     page = max(1, page); page_size = 20
     stmt = select(Student).join(Student.user).join(Student.schoolClass).options(selectinload(Student.user), selectinload(Student.schoolClass))
     if admin.role == Role.SCHOOL_ADMIN:
+        if not admin.schoolId:
+            raise HTTPException(403, "School account is not assigned to a school")
         stmt = stmt.where(Student.schoolId == admin.schoolId)
     if classId: stmt = stmt.where(Student.classId == classId)
     if q.strip():
@@ -757,22 +826,26 @@ def create_student(data: StudentCreate, request: Request, db: DBSession = Depend
     if admin.role == Role.SCHOOL_ADMIN and not school_id:
         raise HTTPException(403, "School account is not assigned to a school")
     if len(student_code) < 2 or len(full_name) < 2: raise HTTPException(400, "Student ID and full name are required")
-    if not db.get(SchoolClass, data.classId): raise HTTPException(400, "Selected class does not exist")
+    school_class = db.get(SchoolClass, data.classId)
+    if not school_class or (admin.role == Role.SCHOOL_ADMIN and school_class.schoolId != school_id):
+        raise HTTPException(400, "Selected class does not exist")
     if db.scalar(select(User).where(User.loginId == username)):
         conflict("Username already exists")
-    if db.scalar(select(Student).where(Student.studentCode == student_code)):
+    if db.scalar(select(Student).where(Student.studentCode == student_code, Student.schoolId == school_id)):
         conflict("Student ID already exists")
     if data.email and db.scalar(select(User.id).where(func.lower(User.email) == data.email.strip().lower())):
         conflict("Email already exists")
     password = data.password or random_temporary_password()
-    user = User(loginId=username, email=data.email, phone=data.phone, schoolId=school_id,
+    email = data.email.strip().lower() if data.email else None
+    user = User(loginId=username, email=email, phone=data.phone, schoolId=school_id,
                 passwordHash=hash_password(password), role=Role.STUDENT, mustChangePw=data.password is None)
     db.add(user); db.flush()
     student = Student(userId=user.id, studentCode=student_code, fullName=full_name, gender=data.gender,
                       classId=data.classId, classArm=data.classArm, academicSession=data.academicSession,
                       schoolId=school_id)
     db.add(student); db.flush()
-    write_audit(db, "STUDENT_CREATE", {"studentCode": student_code, "classId": data.classId}, admin.id, client_ip(request))
+    write_audit(db, "STUDENT_CREATE", {"studentCode": student_code, "classId": data.classId},
+                admin.id, client_ip(request), school_id)
     db.commit()
     return {"id": student.id, "studentCode": student.studentCode, "password": None if data.password else password}
 
@@ -780,9 +853,14 @@ def create_student(data: StudentCreate, request: Request, db: DBSession = Depend
 def update_student(student_id: str, data: StudentPatch, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     row = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
     if not row: raise HTTPException(404, "Student not found")
+    if admin.role == Role.SCHOOL_ADMIN and (not admin.schoolId or row.schoolId != admin.schoolId):
+        raise HTTPException(404, "Student not found")
     values = data.model_dump(exclude_unset=True)
     active = values.pop("active", None)
-    if values.get("classId") and not db.get(SchoolClass, values["classId"]): raise HTTPException(400, "Selected class does not exist")
+    if values.get("classId"):
+        school_class = db.get(SchoolClass, values["classId"])
+        if not school_class or (admin.role == Role.SCHOOL_ADMIN and school_class.schoolId != admin.schoolId):
+            raise HTTPException(400, "Selected class does not exist")
     if "fullName" in values:
         values["fullName"] = (values["fullName"] or "").strip()
         if len(values["fullName"]) < 2: raise HTTPException(400, "Full name is required")
@@ -791,7 +869,8 @@ def update_student(student_id: str, data: StudentPatch, request: Request, db: DB
         row.user.active = active
         if not active:
             db.query(LoginSession).filter(LoginSession.userId == row.userId).delete(synchronize_session=False)
-    write_audit(db, "STUDENT_UPDATE", {"id": student_id, **values, "active": active}, admin.id, client_ip(request))
+    write_audit(db, "STUDENT_UPDATE", {"id": student_id, **values, "active": active},
+                admin.id, client_ip(request), row.schoolId)
     db.commit()
     return {"id": row.id}
 
@@ -799,15 +878,21 @@ def update_student(student_id: str, data: StudentPatch, request: Request, db: DB
 def reset_student_password(student_id: str, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     row = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
     if not row: raise HTTPException(404, "Student not found")
+    if admin.role == Role.SCHOOL_ADMIN and (not admin.schoolId or row.schoolId != admin.schoolId):
+        raise HTTPException(404, "Student not found")
     password = random_temporary_password()
     row.user.passwordHash = hash_password(password); row.user.mustChangePw = True
     db.query(LoginSession).filter(LoginSession.userId == row.userId).delete(synchronize_session=False)
-    write_audit(db, "STUDENT_PASSWORD_RESET", {"id": student_id, "studentCode": row.studentCode}, admin.id, client_ip(request))
+    write_audit(db, "STUDENT_PASSWORD_RESET", {"id": student_id, "studentCode": row.studentCode},
+                admin.id, client_ip(request), row.schoolId)
     db.commit()
     return {"studentCode": row.studentCode, "password": password}
 
 @router.post("/students/import")
 def import_students(data: dict, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
+    school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
+    if admin.role == Role.SCHOOL_ADMIN and not school_id:
+        raise HTTPException(403, "School account is not assigned to a school")
     csv_text = data.get("csv")
     if not isinstance(csv_text, str) or len(csv_text) > 1_000_000: raise HTTPException(400, "Invalid CSV upload")
     reader = csv.DictReader(io.StringIO(csv_text))
@@ -816,7 +901,10 @@ def import_students(data: dict, request: Request, db: DBSession = Depends(get_db
     rows = [{normalize(k): (v or "").strip() for k, v in row.items()} for row in reader]
     if not rows: raise HTTPException(400, "The file has no rows")
     if len(rows) > 300: raise HTTPException(400, "Import up to 300 students at a time")
-    classes = {c.name.upper(): c.id for c in db.scalars(select(SchoolClass)).all()}
+    class_stmt = select(SchoolClass)
+    if admin.role == Role.SCHOOL_ADMIN:
+        class_stmt = class_stmt.where(SchoolClass.schoolId == school_id)
+    classes = {c.name.upper(): c.id for c in db.scalars(class_stmt).all()}
     seen: set[str] = set(); created = []; skipped = []
     for idx, row in enumerate(rows, start=2):
         code, full_name, class_name = row.get("studentcode", ""), row.get("fullname", ""), row.get("class", "")
@@ -828,25 +916,37 @@ def import_students(data: dict, request: Request, db: DBSession = Depends(get_db
             reason = "Gender must be M or F"
         elif class_name.upper() not in classes:
             reason = f'Class "{class_name}" does not exist'
-        elif code in seen or db.scalar(select(User.id).where(User.loginId == code)):
+        elif code in seen or db.scalar(select(Student.id).where(
+            Student.studentCode == code, Student.schoolId == school_id
+        )) or db.scalar(select(User.id).where(User.loginId == code)):
             reason = "Student ID already exists"
         elif supplied_pw and len(supplied_pw) < 6:
             reason = "Password must contain at least 6 characters"
         if reason:
             skipped.append({"row": idx, "studentCode": code, "reason": reason}); continue
         seen.add(code); password = supplied_pw or random_temporary_password()
-        user = User(loginId=code, passwordHash=hash_password(password), role=Role.STUDENT, mustChangePw=not bool(supplied_pw))
+        user = User(loginId=code, passwordHash=hash_password(password), role=Role.STUDENT,
+                    schoolId=school_id, mustChangePw=not bool(supplied_pw))
         db.add(user); db.flush()
-        student = Student(userId=user.id, studentCode=code, fullName=full_name, classId=classes[class_name.upper()], gender=gender or None)
+        student = Student(userId=user.id, studentCode=code, fullName=full_name,
+                          classId=classes[class_name.upper()], gender=gender or None, schoolId=school_id)
         db.add(student)
         created.append({"studentCode": code, "fullName": full_name, "class": class_name, "password": None if supplied_pw else password})
-    write_audit(db, "STUDENT_IMPORT", {"created": len(created), "skipped": len(skipped)}, admin.id, client_ip(request))
+    write_audit(db, "STUDENT_IMPORT", {"created": len(created), "skipped": len(skipped)},
+                admin.id, client_ip(request), school_id)
     db.commit()
     return {"created": created, "skipped": skipped}
 
 @router.get("/students/export")
 def export_students(request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
-    rows = db.scalars(select(Student).join(Student.schoolClass).options(selectinload(Student.schoolClass), selectinload(Student.user)).order_by(SchoolClass.name, Student.fullName)).all()
+    stmt = select(Student).join(Student.schoolClass).options(
+        selectinload(Student.schoolClass), selectinload(Student.user)
+    )
+    if admin.role == Role.SCHOOL_ADMIN:
+        if not admin.schoolId:
+            raise HTTPException(403, "School account is not assigned to a school")
+        stmt = stmt.where(Student.schoolId == admin.schoolId)
+    rows = db.scalars(stmt.order_by(SchoolClass.name, Student.fullName)).all()
     out = io.StringIO(); writer = csv.DictWriter(out, fieldnames=["studentCode", "fullName", "class", "gender", "active"]); writer.writeheader()
     safe = lambda value: ("'" + value) if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
     for row in rows:

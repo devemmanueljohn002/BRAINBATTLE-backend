@@ -463,3 +463,218 @@ def test_speed_challenge_rejects_invalid_patch_and_hides_scheduled_challenge(cli
     assert listed.json()["challenges"] == []
     unavailable = student_client.get(f"/api/v1/student/speed-challenges/{challenge_id}")
     assert unavailable.status_code == 404
+
+
+def _create_registration_school(client, name, code, include_admin=False):
+    from app.api.deps import get_db
+    from app.core.security import hash_password
+    from app.models import Administrator, Role, School, SchoolClass, User
+
+    db_generator = client.app.dependency_overrides[get_db]()
+    db = next(db_generator)
+    try:
+        school = School(
+            name=name, code=code, slug=code.lower(), schoolType="PRIVATE",
+            country="Nigeria", accessStatus="ACTIVE", subscriptionPlan="TRIAL", features={},
+        )
+        db.add(school)
+        db.flush()
+        school_class = SchoolClass(name="JSS1", category="JUNIOR", schoolId=school.id)
+        db.add(school_class)
+        admin_id = None
+        if include_admin:
+            user = User(
+                loginId=f"admin-{code.lower()}", email=f"admin-{code.lower()}@example.test",
+                passwordHash=hash_password("School-Admin-Password-123"), role=Role.SCHOOL_ADMIN,
+                schoolId=school.id,
+            )
+            db.add(user)
+            db.flush()
+            db.add(Administrator(userId=user.id, fullName="School Administrator"))
+            admin_id = user.id
+        db.commit()
+        return school.id, school_class.id, admin_id
+    finally:
+        db.close()
+        db_generator.close()
+
+
+def test_public_school_registration_requires_super_admin_approval(client):
+    from fastapi.testclient import TestClient
+    from app.api.deps import get_db
+    from app.core.security import hash_password
+    from app.models import Role, User
+
+    payload = {
+        "name": "Westbrook Academy",
+        "schoolType": "PRIVATE",
+        "country": "Nigeria",
+        "state": "Lagos",
+        "adminFullName": "Ada Schoollead",
+        "adminEmail": "ada@westbrook.example",
+        "password": "School-Password-123",
+    }
+    escalation_attempt = client.post("/api/v1/auth/register-school", json={**payload, "role": "SUPER_ADMIN"})
+    assert escalation_attempt.status_code == 422
+    registration = client.post("/api/v1/auth/register-school", json=payload)
+    assert registration.status_code == 201, registration.text
+    result = registration.json()
+    assert result["status"] == "PENDING"
+    assert result["school"]["code"].startswith("BB-SCH-")
+    assert client.post("/api/v1/auth/login", json={
+        "loginId": "ada@westbrook.example", "password": "School-Password-123",
+    }).status_code == 403
+
+    db_generator = client.app.dependency_overrides[get_db]()
+    db = next(db_generator)
+    try:
+        platform_user = User(
+            loginId="platform-root", passwordHash=hash_password("Platform-Password-123"),
+            role=Role.SUPER_ADMIN,
+        )
+        db.add(platform_user)
+        db.commit()
+    finally:
+        db.close()
+        db_generator.close()
+
+    platform_client = TestClient(client.app)
+    logged_in = platform_client.post("/api/v1/auth/login", json={
+        "loginId": "platform-root", "password": "Platform-Password-123",
+    })
+    assert logged_in.status_code == 200
+    pending = platform_client.get("/api/v1/platform/registrations")
+    assert pending.status_code == 200
+    assert pending.json()["rows"][0]["school"]["id"]
+    approved = platform_client.post(f"/api/v1/platform/registrations/{result['school']['code']}/approve")
+    assert approved.status_code == 404
+    school_id = pending.json()["rows"][0]["school"]["id"]
+    approved = platform_client.post(f"/api/v1/platform/registrations/{school_id}/approve")
+    assert approved.status_code == 200, approved.text
+
+    school_admin = TestClient(client.app)
+    admin_login = school_admin.post("/api/v1/auth/login", json={
+        "loginId": "ada@westbrook.example", "password": "School-Password-123",
+    })
+    assert admin_login.status_code == 200
+    assert admin_login.json()["role"] == "SCHOOL_ADMIN"
+
+
+def test_public_teacher_registration_is_school_scoped_and_approval_gated(client):
+    from fastapi.testclient import TestClient
+
+    first_school_id, _, first_admin_id = _create_registration_school(client, "North School", "BB-NORTH", True)
+    _, _, _ = _create_registration_school(client, "South School", "BB-SOUTH", True)
+
+    invalid = client.post("/api/v1/auth/register-teacher", json={
+        "fullName": "Taylor Teacher",
+        "email": "taylor@north.example",
+        "password": "Teacher-Password-123",
+        "schoolCode": "NO-SCHOOL",
+    })
+    assert invalid.status_code == 404
+
+    registration = client.post("/api/v1/auth/register-teacher", json={
+        "fullName": "Taylor Teacher",
+        "email": "taylor@north.example",
+        "password": "Teacher-Password-123",
+        "schoolCode": "BB-NORTH",
+        "subjects": ["Mathematics"],
+        "department": "Science",
+    })
+    assert registration.status_code == 201, registration.text
+    assert registration.json()["status"] == "PENDING"
+    assert client.post("/api/v1/auth/login", json={
+        "loginId": "taylor@north.example", "password": "Teacher-Password-123",
+    }).status_code == 403
+
+    school_admin = TestClient(client.app)
+    assert school_admin.post("/api/v1/auth/login", json={
+        "loginId": "admin-bb-north", "password": "School-Admin-Password-123",
+    }).status_code == 200
+    requests = school_admin.get("/api/v1/admin/teacher-registrations")
+    assert requests.status_code == 200
+    assert len(requests.json()) == 1
+    teacher_id = requests.json()[0]["id"]
+
+    south_admin = TestClient(client.app)
+    assert south_admin.post("/api/v1/auth/login", json={
+        "loginId": "admin-bb-south", "password": "School-Admin-Password-123",
+    }).status_code == 200
+    assert south_admin.post(f"/api/v1/admin/teacher-registrations/{teacher_id}/approve").status_code == 404
+    approved = school_admin.post(f"/api/v1/admin/teacher-registrations/{teacher_id}/approve")
+    assert approved.status_code == 200
+    teacher_client = TestClient(client.app)
+    assert teacher_client.post("/api/v1/auth/login", json={
+        "loginId": "taylor@north.example", "password": "Teacher-Password-123",
+    }).json()["role"] == "TEACHER"
+    assert first_school_id
+
+
+def test_student_registration_validates_school_class_tenant_and_scope(client):
+    from fastapi.testclient import TestClient
+
+    _, north_class_id, _ = _create_registration_school(client, "North Academy", "BB-NORTH", True)
+    _, south_class_id, _ = _create_registration_school(client, "South Academy", "BB-SOUTH", True)
+    school_options = client.get("/api/v1/auth/registration-options?schoolCode=BB-NORTH")
+    assert school_options.status_code == 200
+    assert [item["id"] for item in school_options.json()["classes"]] == [north_class_id]
+
+    cross_tenant = client.post("/api/v1/auth/register", json={
+        "studentCode": "NORTH-001",
+        "fullName": "Jordan Student",
+        "classId": south_class_id,
+        "schoolCode": "BB-NORTH",
+        "password": "Student-Password-123",
+    })
+    assert cross_tenant.status_code == 400
+
+    north = client.post("/api/v1/auth/register", json={
+        "studentCode": "NORTH-001",
+        "fullName": "Jordan Student",
+        "classId": north_class_id,
+        "schoolCode": "BB-NORTH",
+        "password": "Student-Password-123",
+    })
+    assert north.status_code == 201, north.text
+    assert north.json()["status"] == "PENDING"
+    assert client.post("/api/v1/auth/login", json={
+        "loginId": "NORTH-001", "password": "Student-Password-123",
+    }).status_code == 403
+
+    school_admin = TestClient(client.app)
+    assert school_admin.post("/api/v1/auth/login", json={
+        "loginId": "admin-bb-north", "password": "School-Admin-Password-123",
+    }).status_code == 200
+    cross_tenant_create = school_admin.post("/api/v1/admin/students", json={
+        "studentCode": "SOUTH-001",
+        "fullName": "South Student",
+        "classId": south_class_id,
+        "password": "Student-Password-123",
+    })
+    assert cross_tenant_create.status_code == 400
+    requests = school_admin.get("/api/v1/admin/registrations")
+    assert requests.status_code == 200
+    assert [row["studentCode"] for row in requests.json()] == ["NORTH-001"]
+    approved = school_admin.post(f"/api/v1/admin/registrations/{requests.json()[0]['id']}/approve")
+    assert approved.status_code == 200
+
+    south_admin = TestClient(client.app)
+    assert south_admin.post("/api/v1/auth/login", json={
+        "loginId": "admin-bb-south", "password": "School-Admin-Password-123",
+    }).status_code == 200
+    south_student = south_admin.post("/api/v1/admin/students", json={
+        "studentCode": "SOUTH-001",
+        "fullName": "South Student",
+        "classId": south_class_id,
+        "password": "Student-Password-123",
+    })
+    assert south_student.status_code == 201
+    student_id = south_student.json()["id"]
+    assert school_admin.patch(f"/api/v1/admin/students/{student_id}", json={"fullName": "Modified"}).status_code == 404
+    assert school_admin.post(f"/api/v1/admin/students/{student_id}/reset-password").status_code == 404
+
+    student_client = TestClient(client.app)
+    assert student_client.post("/api/v1/auth/login", json={
+        "loginId": "NORTH-001", "password": "Student-Password-123",
+    }).status_code == 200

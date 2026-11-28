@@ -72,6 +72,7 @@ class School(Base):
     code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
     slug: Mapped[str] = mapped_column(String(120), unique=True, index=True)
     schoolType: Mapped[str] = mapped_column(String(80), default="PRIVATE")
+    country: Mapped[str | None] = mapped_column(String(120), nullable=True)
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
     state: Mapped[str | None] = mapped_column(String(120), nullable=True)
     lga: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -130,6 +131,8 @@ class Teacher(Base):
     userId: Mapped[str] = mapped_column(ForeignKey("User.id"), unique=True)
     fullName: Mapped[str] = mapped_column(String(160))
     schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="SET NULL"), nullable=True, index=True)
+    department: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    subjects: Mapped[list | None] = mapped_column(JSON, nullable=True)
     user: Mapped[User] = relationship(back_populates="teacher")
     classes: Mapped[list[SchoolClass]] = relationship(back_populates="teacher")
 

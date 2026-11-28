@@ -10,9 +10,10 @@ from app.core.security import hash_password, random_temporary_password
 from app.db.session import get_db
 from app.models import (
     Role, User, Administrator, School, Student, Teacher, SchoolClass,
-    Examination, Question, LiveCompetition, ExaminationResult, AuditLog,
+    Examination, Question, LiveCompetition, ExaminationResult, AuditLog, Session as LoginSession,
 )
 from app.services.audit import write_audit
+from app.core.time import utcnow
 
 router = APIRouter(prefix="/platform", tags=["Platform SaaS"])
 SuperAdmin = Depends(require_roles(Role.SUPER_ADMIN))
@@ -23,6 +24,7 @@ class SchoolCreate(BaseModel):
     name: str = Field(min_length=2, max_length=200)
     abbreviation: str | None = Field(default=None, max_length=40)
     schoolType: str = "PRIVATE"
+    country: str | None = Field(default=None, max_length=120)
     address: str | None = None
     state: str | None = None
     lga: str | None = None
@@ -49,6 +51,7 @@ class SchoolPatch(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=200)
     abbreviation: str | None = None
     schoolType: str | None = None
+    country: str | None = Field(default=None, max_length=120)
     address: str | None = None
     state: str | None = None
     lga: str | None = None
@@ -79,6 +82,7 @@ def school_payload(school: School):
         "code": school.code,
         "slug": school.slug,
         "schoolType": school.schoolType,
+        "country": school.country,
         "address": school.address,
         "state": school.state,
         "lga": school.lga,
@@ -104,6 +108,7 @@ def school_payload(school: School):
 def platform_dashboard(db: DBSession = Depends(get_db), _admin=SuperAdmin):
     return {
         "schools": db.scalar(select(func.count(School.id))) or 0,
+        "pendingSchools": db.scalar(select(func.count(School.id)).where(School.accessStatus == "PENDING")) or 0,
         "activeSchools": db.scalar(select(func.count(School.id)).where(School.accessStatus == "ACTIVE")) or 0,
         "trialSchools": db.scalar(select(func.count(School.id)).where(School.accessStatus == "TRIAL")) or 0,
         "suspendedSchools": db.scalar(select(func.count(School.id)).where(School.accessStatus == "SUSPENDED")) or 0,
@@ -129,10 +134,82 @@ def list_schools(q: str = "", status: str | None = None, page: int = 1,
         term = f"%{q.strip()}%"
         stmt = stmt.where(School.name.ilike(term) | School.code.ilike(term) | School.slug.ilike(term))
     if status:
+        if status not in {"PENDING", "ACTIVE", "TRIAL", "REJECTED", "SUSPENDED", "EXPIRED"}:
+            raise HTTPException(400, "Invalid school status")
         stmt = stmt.where(School.accessStatus == status)
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     rows = db.scalars(stmt.order_by(School.createdAt.desc()).offset((page - 1) * page_size).limit(page_size)).all()
     return {"rows": [school_payload(row) for row in rows], "total": total, "page": page, "pageSize": page_size}
+
+@router.get("/registrations")
+def list_school_registrations(q: str = "", db: DBSession = Depends(get_db), _admin=SuperAdmin):
+    stmt = select(School).where(School.accessStatus == "PENDING")
+    if q.strip():
+        term = f"%{q.strip()}%"
+        stmt = stmt.where(School.name.ilike(term) | School.code.ilike(term) | School.email.ilike(term))
+    schools = db.scalars(stmt.order_by(School.createdAt.desc())).all()
+    rows = []
+    for school in schools:
+        administrator = db.scalar(select(User).where(
+            User.schoolId == school.id, User.role == Role.SCHOOL_ADMIN
+        ).order_by(User.createdAt).limit(1))
+        profile = db.scalar(select(Administrator).where(Administrator.userId == administrator.id)) if administrator else None
+        rows.append({
+            "school": school_payload(school),
+            "administrator": {
+                "fullName": profile.fullName if profile else None,
+                "email": administrator.email if administrator else None,
+                "phone": administrator.phone if administrator else None,
+            } if administrator else None,
+        })
+    return {"rows": rows, "total": len(rows)}
+
+@router.post("/registrations/{school_id}/approve")
+def approve_school_registration(school_id: str, request: Request,
+                                db: DBSession = Depends(get_db), admin=SuperAdmin):
+    school = db.get(School, school_id)
+    if not school:
+        raise HTTPException(404, "School registration not found")
+    if school.accessStatus != "PENDING":
+        raise HTTPException(409, "School registration is no longer pending")
+    school.accessStatus = "ACTIVE"
+    school.lastStatusChange = utcnow()
+    school.updatedBy = admin.id
+    accounts = db.scalars(select(User).where(
+        User.schoolId == school.id, User.role == Role.SCHOOL_ADMIN
+    )).all()
+    for user in accounts:
+        user.active = True
+        user.approved = True
+        user.accountStatus = "ACTIVE"
+    write_audit(db, "SCHOOL_REGISTRATION_APPROVED", {"schoolId": school.id},
+                admin.id, client_ip(request), school.id)
+    db.commit()
+    return {"ok": True, "accessStatus": school.accessStatus}
+
+@router.post("/registrations/{school_id}/reject")
+def reject_school_registration(school_id: str, request: Request,
+                               db: DBSession = Depends(get_db), admin=SuperAdmin):
+    school = db.get(School, school_id)
+    if not school:
+        raise HTTPException(404, "School registration not found")
+    if school.accessStatus != "PENDING":
+        raise HTTPException(409, "School registration is no longer pending")
+    school.accessStatus = "REJECTED"
+    school.lastStatusChange = utcnow()
+    school.updatedBy = admin.id
+    accounts = db.scalars(select(User).where(
+        User.schoolId == school.id, User.role == Role.SCHOOL_ADMIN
+    )).all()
+    for user in accounts:
+        user.active = False
+        user.approved = False
+        user.accountStatus = "REJECTED"
+        db.query(LoginSession).filter(LoginSession.userId == user.id).delete(synchronize_session=False)
+    write_audit(db, "SCHOOL_REGISTRATION_REJECTED", {"schoolId": school.id},
+                admin.id, client_ip(request), school.id)
+    db.commit()
+    return {"ok": True, "accessStatus": school.accessStatus}
 
 @router.get("/audit")
 def platform_audit(page: int = 1, db: DBSession = Depends(get_db), _admin=SuperAdmin):
@@ -167,7 +244,7 @@ def create_school(data: SchoolCreate, request: Request, db: DBSession = Depends(
         raise HTTPException(409, "School administrator email already exists")
     school = School(
         name=data.name.strip(), abbreviation=data.abbreviation, code=code, slug=slug,
-        schoolType=data.schoolType, address=data.address, state=data.state, lga=data.lga,
+        schoolType=data.schoolType, country=data.country, address=data.address, state=data.state, lga=data.lga,
         phone=data.phone, email=data.email, website=data.website, logoUrl=data.logoUrl,
         motto=data.motto, accessStatus=data.accessStatus, subscriptionPlan=data.subscriptionPlan,
         subscriptionStart=None, subscriptionExpiresAt=data.subscriptionExpiresAt,
@@ -230,15 +307,32 @@ def update_school(school_id: str, data: SchoolPatch, request: Request,
     if not school:
         raise HTTPException(404, "School not found")
     values = data.model_dump(exclude_unset=True)
-    if "accessStatus" in values and values["accessStatus"] not in {"TRIAL", "ACTIVE", "SUSPENDED", "EXPIRED", "PENDING"}:
+    if "accessStatus" in values and values["accessStatus"] not in {"TRIAL", "ACTIVE", "SUSPENDED", "EXPIRED", "PENDING", "REJECTED"}:
         raise HTTPException(400, "Invalid school access status")
     if "name" in values:
         values["name"] = values["name"].strip()
+    previous_status = school.accessStatus
     for key, value in values.items():
         setattr(school, key, value)
     if "accessStatus" in values:
-        school.lastStatusChange = datetime.utcnow()
+        school.lastStatusChange = utcnow()
         school.updatedBy = admin.id
+        school_users = db.scalars(select(User).where(User.schoolId == school.id)).all()
+        if values["accessStatus"] in {"ACTIVE", "TRIAL"} and previous_status == "PENDING":
+            for user in school_users:
+                if user.role == Role.SCHOOL_ADMIN and user.accountStatus == "PENDING":
+                    user.active = True
+                    user.approved = True
+                    user.accountStatus = "ACTIVE"
+        elif values["accessStatus"] == "REJECTED":
+            for user in school_users:
+                if user.role == Role.SCHOOL_ADMIN:
+                    user.active = False
+                    user.approved = False
+                    user.accountStatus = "REJECTED"
+        if values["accessStatus"] in {"SUSPENDED", "EXPIRED", "REJECTED"}:
+            for user in school_users:
+                db.query(LoginSession).filter(LoginSession.userId == user.id).delete(synchronize_session=False)
     write_audit(db, "SCHOOL_UPDATED", {"schoolId": school.id, "changes": sorted(values)}, admin.id, client_ip(request), school.id)
     db.commit()
     db.refresh(school)
