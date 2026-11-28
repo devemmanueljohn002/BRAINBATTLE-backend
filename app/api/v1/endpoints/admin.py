@@ -14,13 +14,15 @@ from app.db.session import get_db
 from app.models import (Role, User, Administrator, Teacher, SchoolClass, Student, Subject, Topic, Question,
     QuestionOption, Difficulty, QStatus, QType, Examination, ExaminationQuestion, ExaminationSession, ExamStatus,
     SessionStatus, ExaminationResult, Session as LoginSession, AuditLog, CompetitionRound, RoundType,
-    CompetitionParticipant, ClassScore, Certificate, Announcement, SchoolSetting, Leaderboard)
+    CompetitionParticipant, ClassScore, Certificate, Announcement, SchoolSetting, Leaderboard, School)
 from app.services.audit import write_audit
 from app.core.time import utcnow
 from app.services.serializers import class_payload, student_payload, exam_payload, question_admin_payload
 
 router = APIRouter(prefix="/admin", tags=["Administration"])
-Admin = Depends(require_roles(Role.ADMIN))
+Admin = Depends(require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN))
+QuizAdmin = Depends(require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN, Role.QUIZ_MANAGER))
+StudentAdmin = Depends(require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN, Role.STUDENT_MANAGER))
 
 class InputModel(BaseModel):
     pass
@@ -36,15 +38,39 @@ class ClassPatch(InputModel):
 
 class StudentCreate(InputModel):
     studentCode: str = Field(min_length=2, max_length=40)
+    username: str | None = Field(default=None, min_length=2, max_length=60)
     fullName: str = Field(min_length=2, max_length=120)
     classId: str
     gender: Literal["M", "F"] | None = None
     password: str | None = Field(default=None, min_length=6, max_length=100)
+    email: str | None = Field(default=None, max_length=254)
+    phone: str | None = Field(default=None, max_length=40)
+    classArm: str | None = Field(default=None, max_length=40)
+    academicSession: str | None = Field(default=None, max_length=32)
 
 class StudentPatch(InputModel):
     fullName: str | None = Field(default=None, min_length=2, max_length=120)
     classId: str | None = None
     gender: Literal["M", "F"] | None = None
+    active: bool | None = None
+    email: str | None = Field(default=None, max_length=254)
+    phone: str | None = Field(default=None, max_length=40)
+    classArm: str | None = Field(default=None, max_length=40)
+    academicSession: str | None = Field(default=None, max_length=32)
+
+class AdminUserCreate(InputModel):
+    loginId: str = Field(min_length=2, max_length=60)
+    fullName: str = Field(min_length=2, max_length=160)
+    role: Role
+    email: str | None = Field(default=None, max_length=254)
+    phone: str | None = Field(default=None, max_length=40)
+    password: str | None = Field(default=None, min_length=8, max_length=100)
+
+class AdminUserPatch(InputModel):
+    fullName: str | None = Field(default=None, min_length=2, max_length=160)
+    role: Role | None = None
+    email: str | None = Field(default=None, max_length=254)
+    phone: str | None = Field(default=None, max_length=40)
     active: bool | None = None
 
 class OptionInput(InputModel):
@@ -122,10 +148,404 @@ class RoundCreate(InputModel):
 def conflict(message: str):
     raise HTTPException(409, message)
 
+ADMIN_ACCOUNT_ROLES = {Role.SUPER_ADMIN, Role.ADMIN, Role.QUIZ_MANAGER, Role.STUDENT_MANAGER}
+
+
+def user_account_payload(user: User):
+    profile = user.admin or user.teacher or user.student
+    student_payload = None
+    if user.student:
+        student_payload = {
+            "studentCode": user.student.studentCode,
+            "classId": user.student.classId,
+            "classArm": user.student.classArm,
+            "academicSession": user.student.academicSession,
+            "className": user.student.schoolClass.name if user.student.schoolClass else None,
+        }
+    return {
+        "id": user.id,
+        "loginId": user.loginId,
+        "fullName": profile.fullName if profile else user.loginId,
+        "email": user.email,
+        "phone": user.phone,
+        "role": user.role.value,
+        "active": user.active,
+        "approved": user.approved,
+        "accountStatus": user.accountStatus,
+        "mustChangePw": user.mustChangePw,
+        "createdAt": user.createdAt,
+        "updatedAt": user.updatedAt,
+        "student": student_payload,
+    }
+
+
+def active_super_admin_count(db: DBSession) -> int:
+    return db.scalar(select(func.count(User.id)).where(
+        User.role == Role.SUPER_ADMIN, User.active.is_(True), User.accountStatus == "ACTIVE"
+    )) or 0
+
+
+@router.get("/users")
+def list_users(q: str = "", role: Role | None = None, status: str | None = None, page: int = 1,
+               classId: str | None = None, classArm: str | None = None, academicSession: str | None = None,
+               db: DBSession = Depends(get_db), admin=Admin):
+    page = max(1, page)
+    page_size = 50
+    stmt = select(User).options(selectinload(User.admin), selectinload(User.teacher), selectinload(User.student))
+    if admin.role == Role.SCHOOL_ADMIN:
+        if not admin.schoolId:
+            raise HTTPException(403, "School account is not assigned to a school")
+        stmt = stmt.where(User.schoolId == admin.schoolId)
+    if role:
+        stmt = stmt.where(User.role == role)
+    if status:
+        if status not in {"ACTIVE", "PENDING", "SUSPENDED", "REJECTED"}:
+            raise HTTPException(status_code=400, detail="Invalid account status")
+        stmt = stmt.where(User.accountStatus == status)
+    if classId or classArm or academicSession:
+        stmt = stmt.join(Student, Student.userId == User.id)
+        if classId:
+            stmt = stmt.where(Student.classId == classId)
+        if classArm:
+            stmt = stmt.where(Student.classArm == classArm)
+        if academicSession:
+            stmt = stmt.where(Student.academicSession == academicSession)
+    if q.strip():
+        term = f"%{q.strip()}%"
+        stmt = stmt.outerjoin(Administrator, Administrator.userId == User.id).outerjoin(
+            Teacher, Teacher.userId == User.id
+        ).outerjoin(Student, Student.userId == User.id).where(or_(
+            User.loginId.ilike(term), User.email.ilike(term),
+            Administrator.fullName.ilike(term), Teacher.fullName.ilike(term), Student.fullName.ilike(term),
+        ))
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = db.scalars(stmt.order_by(User.createdAt.desc()).offset((page - 1) * page_size).limit(page_size)).unique().all()
+    return {"rows": [user_account_payload(user) for user in rows], "total": total, "page": page, "pageSize": page_size}
+
+
+@router.get("/users/stats")
+def user_stats(db: DBSession = Depends(get_db), _admin=Admin):
+    return {
+        "total": db.scalar(select(func.count(User.id))) or 0,
+        "students": db.scalar(select(func.count(User.id)).where(User.role == Role.STUDENT)) or 0,
+        "administrators": db.scalar(select(func.count(User.id)).where(User.role.in_(ADMIN_ACCOUNT_ROLES))) or 0,
+        "teachers": db.scalar(select(func.count(User.id)).where(User.role == Role.TEACHER)) or 0,
+        "pending": db.scalar(select(func.count(User.id)).where(User.accountStatus == "PENDING")) or 0,
+        "suspended": db.scalar(select(func.count(User.id)).where(User.accountStatus == "SUSPENDED")) or 0,
+        "active": db.scalar(select(func.count(User.id)).where(User.accountStatus == "ACTIVE")) or 0,
+    }
+
+
+@router.post("/users", status_code=201)
+def create_admin_user(data: AdminUserCreate, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+    login_id = data.loginId.strip()
+    email = data.email.strip().lower() if data.email else None
+    if data.role not in ADMIN_ACCOUNT_ROLES:
+        raise HTTPException(status_code=400, detail="Choose an administrator role")
+    if data.role == Role.SUPER_ADMIN and admin.role != Role.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Only a Super Admin can create another Super Admin")
+    if db.scalar(select(User.id).where(User.loginId == login_id)):
+        conflict("Login ID already exists")
+    if email and db.scalar(select(User.id).where(func.lower(User.email) == email)):
+        conflict("Email is already registered")
+    password = data.password or random_temporary_password()
+    user = User(loginId=login_id, email=email, phone=data.phone.strip() if data.phone else None,
+                passwordHash=hash_password(password), role=data.role, mustChangePw=data.password is None)
+    db.add(user)
+    db.flush()
+    db.add(Administrator(userId=user.id, fullName=data.fullName.strip()))
+    write_audit(db, "ADMIN_USER_CREATE", {"userId": user.id, "role": data.role.value}, admin.id, client_ip(request))
+    db.commit()
+    return {"id": user.id, "loginId": user.loginId, "role": user.role.value,
+            "temporaryPassword": password if data.password is None else None}
+
+
+@router.patch("/users/{user_id}")
+def update_admin_user(user_id: str, data: AdminUserPatch, request: Request,
+                      db: DBSession = Depends(get_db), admin=Admin):
+    user = db.scalar(select(User).options(selectinload(User.admin), selectinload(User.teacher),
+                                           selectinload(User.student)).where(User.id == user_id))
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+    changes = data.model_dump(exclude_unset=True)
+    requested_role = changes.get("role")
+    if requested_role is not None:
+        if requested_role not in ADMIN_ACCOUNT_ROLES:
+            raise HTTPException(status_code=400, detail="Choose an administrator role")
+        if user.id == admin.id and requested_role != user.role:
+            raise HTTPException(status_code=400, detail="You cannot change your own role")
+        if (user.role == Role.SUPER_ADMIN or requested_role == Role.SUPER_ADMIN) and admin.role != Role.SUPER_ADMIN:
+            raise HTTPException(status_code=403, detail="Only a Super Admin can manage Super Admin accounts")
+        if user.role == Role.SUPER_ADMIN and requested_role != Role.SUPER_ADMIN and active_super_admin_count(db) <= 1:
+            conflict("At least one active Super Admin must remain")
+        user.role = requested_role
+        if not user.admin:
+            db.add(Administrator(userId=user.id, fullName=user.loginId))
+    if "email" in changes:
+        email = changes["email"].strip().lower() if changes["email"] else None
+        if email and db.scalar(select(User.id).where(func.lower(User.email) == email, User.id != user.id)):
+            conflict("Email is already registered")
+        user.email = email
+    if "phone" in changes:
+        user.phone = changes["phone"].strip() if changes["phone"] else None
+    if "fullName" in changes:
+        name = changes["fullName"].strip()
+        if user.admin:
+            user.admin.fullName = name
+        elif user.teacher:
+            user.teacher.fullName = name
+        elif user.student:
+            user.student.fullName = name
+    if "active" in changes:
+        active = changes["active"]
+        if not active and user.id == admin.id:
+            raise HTTPException(status_code=400, detail="You cannot suspend your own account")
+        if user.accountStatus == "PENDING" and active:
+            raise HTTPException(status_code=400, detail="Approve pending registrations through the registration queue")
+        if user.role == Role.SUPER_ADMIN and not active and active_super_admin_count(db) <= 1:
+            conflict("At least one active Super Admin must remain")
+        user.active = active
+        user.approved = user.approved or active
+        user.accountStatus = "ACTIVE" if active else "SUSPENDED"
+    if requested_role is not None or "active" in changes:
+        db.query(LoginSession).filter(LoginSession.userId == user.id).delete(synchronize_session=False)
+    write_audit(db, "ADMIN_USER_UPDATE", {"userId": user.id, "changes": sorted(changes)}, admin.id, client_ip(request))
+    db.commit()
+    return user_account_payload(user)
+
+
+@router.delete("/users/{user_id}")
+def deactivate_admin_user(user_id: str, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if user.id == admin.id:
+        raise HTTPException(status_code=400, detail="You cannot deactivate your own account")
+    if user.role == Role.SUPER_ADMIN and active_super_admin_count(db) <= 1:
+        conflict("At least one active Super Admin must remain")
+    user.active = False
+    user.accountStatus = "SUSPENDED"
+    db.query(LoginSession).filter(LoginSession.userId == user.id).delete(synchronize_session=False)
+    write_audit(db, "ADMIN_USER_DEACTIVATE", {"userId": user.id}, admin.id, client_ip(request))
+    db.commit()
+    return {"ok": True, "accountStatus": user.accountStatus}
+
+
+@router.post("/users/{user_id}/reset-password")
+def reset_account_password(user_id: str, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if user.role == Role.SUPER_ADMIN and admin.role != Role.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Only a Super Admin can reset another Super Admin password")
+    password = random_temporary_password()
+    user.passwordHash = hash_password(password)
+    user.mustChangePw = True
+    db.query(LoginSession).filter(LoginSession.userId == user.id).delete(synchronize_session=False)
+    write_audit(db, "ADMIN_USER_PASSWORD_RESET", {"userId": user.id}, admin.id, client_ip(request))
+    db.commit()
+    return {"loginId": user.loginId, "temporaryPassword": password}
+
+@router.patch("/users/{user_id}/status")
+def update_account_status(user_id: str, data: dict, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+    status = str(data.get("status", "")).strip().upper()
+    if status not in {"ACTIVE", "SUSPENDED"}:
+        raise HTTPException(status_code=400, detail="Status must be ACTIVE or SUSPENDED")
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if user.id == admin.id:
+        raise HTTPException(status_code=400, detail="You cannot change your own account status")
+    if user.role == Role.SUPER_ADMIN and admin.role != Role.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Only a Super Admin can manage Super Admin accounts")
+    if user.role == Role.SUPER_ADMIN and status != "ACTIVE" and active_super_admin_count(db) <= 1:
+        conflict("At least one active Super Admin must remain")
+    user.active = status == "ACTIVE"
+    user.approved = status == "ACTIVE" or user.approved
+    user.accountStatus = status
+    if status == "SUSPENDED":
+        db.query(LoginSession).filter(LoginSession.userId == user.id).delete(synchronize_session=False)
+    write_audit(db, "ADMIN_USER_STATUS_UPDATE", {"userId": user.id, "status": status}, admin.id, client_ip(request))
+    db.commit()
+    return user_account_payload(user)
+
+@router.post("/users/bulk-import")
+async def bulk_import_students(file: UploadFile = File(...), mode: str = Form("preview"),
+                               request: Request = None, db: DBSession = Depends(get_db),
+                               admin=StudentAdmin):
+    if mode not in {"preview", "import"}:
+        raise HTTPException(400, "Mode must be preview or import")
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(400, "Upload a CSV file")
+    raw = await file.read()
+    if len(raw) > 2_000_000:
+        raise HTTPException(400, "CSV file exceeds the 2 MB size limit")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "CSV file must be UTF-8 encoded")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    if not reader.fieldnames:
+        raise HTTPException(400, "The CSV file has no header row")
+
+    normalized_headers = {name.strip().lower(): name for name in reader.fieldnames if name}
+    rows = []
+    for row_number, row in enumerate(reader, start=2):
+        normalized = {str(key).strip().lower(): str(value or "").strip() for key, value in row.items()}
+        full_name = normalized.get("full_name") or normalized.get("fullname") or ""
+        student_code = normalized.get("student_id") or normalized.get("studentcode") or ""
+        username = normalized.get("username") or student_code
+        email = (normalized.get("email") or "").lower() or None
+        class_name = normalized.get("class") or ""
+        class_arm = normalized.get("class_arm") or normalized.get("classarm") or None
+        academic_session = normalized.get("academic_session") or normalized.get("academicsession") or None
+        password = normalized.get("password") or ""
+        supplied_password = bool(password)
+        errors = []
+        if len(full_name) < 2:
+            errors.append("Missing or invalid full_name")
+        if len(student_code) < 2:
+            errors.append("Missing or invalid student_id")
+        if len(username) < 2:
+            errors.append("Missing or invalid username")
+        if email and ("@" not in email or "." not in email.rsplit("@", 1)[-1]):
+            errors.append("Invalid email")
+        if not class_name:
+            errors.append("Missing class")
+        if password and len(password) < 8:
+            errors.append("Password must contain at least 8 characters")
+        if db.scalar(select(Student.id).where(Student.studentCode == student_code)):
+            errors.append("Duplicate student ID")
+        if db.scalar(select(User.id).where(User.loginId == username)):
+            errors.append("Duplicate username")
+        if email and db.scalar(select(User.id).where(func.lower(User.email) == email)):
+            errors.append("Duplicate email")
+        class_row = db.scalars(select(SchoolClass).where(or_(SchoolClass.name.ilike(class_name), SchoolClass.id == class_name))).first()
+        if not class_row:
+            errors.append("Class not found")
+        rows.append({
+            "row": row_number,
+            "fullName": full_name,
+            "studentCode": student_code,
+            "username": username,
+            "email": email,
+            "className": class_row.name if class_row else class_name,
+            "classId": class_row.id if class_row else None,
+            "classArm": class_arm,
+            "academicSession": academic_session,
+            "password": password,
+            "suppliedPassword": supplied_password,
+            "errors": errors,
+        })
+
+    seen_codes: set[str] = set()
+    seen_usernames: set[str] = set()
+    seen_emails: set[str] = set()
+    for row in rows:
+        code = row["studentCode"]
+        username = row["username"]
+        email = row["email"]
+        if code in seen_codes:
+            row["errors"].append("Duplicate student ID in uploaded file")
+        if username in seen_usernames:
+            row["errors"].append("Duplicate username in uploaded file")
+        if email and email in seen_emails:
+            row["errors"].append("Duplicate email in uploaded file")
+        seen_codes.add(code)
+        seen_usernames.add(username)
+        if email:
+            seen_emails.add(email)
+
+    valid = [row for row in rows if not row["errors"]]
+    if mode == "preview":
+        preview_rows = []
+        for row in rows:
+            preview_rows.append({key: value for key, value in row.items()
+                                 if key not in {"password", "suppliedPassword"}})
+        return {
+            "total": len(rows),
+            "valid": len(valid),
+            "invalid": len(rows) - len(valid),
+            "rows": preview_rows,
+        }
+
+    created = []
+    failed = []
+    for row in valid:
+        password = row["password"] or random_temporary_password()
+        must_change = not bool(row["password"])
+        user = User(loginId=row["username"], email=row["email"],
+                    passwordHash=hash_password(password), role=Role.STUDENT,
+                    mustChangePw=must_change)
+        db.add(user)
+        db.flush()
+        student = Student(userId=user.id, studentCode=row["studentCode"], fullName=row["fullName"],
+                          classId=row["classId"], classArm=row["classArm"],
+                          academicSession=row["academicSession"])
+        db.add(student)
+        created.append({
+            "studentId": student.id,
+            "studentCode": row["studentCode"],
+            "username": row["username"],
+            "fullName": row["fullName"],
+            "password": password if must_change else None,
+        })
+    failed = [{**row, "password": None} for row in rows if row["errors"]]
+    write_audit(db, "STUDENT_BULK_IMPORT", {"created": len(created), "failed": len(failed)},
+                admin.id, client_ip(request))
+    db.commit()
+    return {"successfullyImported": len(created), "failed": len(failed), "created": created, "failedRows": failed}
+
+
+@router.get("/registrations")
+def list_pending_registrations(db: DBSession = Depends(get_db), _admin=StudentAdmin):
+    rows = db.scalars(select(Student).join(Student.user).options(
+        selectinload(Student.user), selectinload(Student.schoolClass)
+    ).where(User.accountStatus == "PENDING").order_by(User.createdAt)).all()
+    return [{"id": row.id, "studentCode": row.studentCode, "fullName": row.fullName,
+             "email": row.user.email, "phone": row.user.phone, "classId": row.classId,
+             "className": row.schoolClass.name, "classArm": row.classArm,
+             "academicSession": row.academicSession, "createdAt": row.user.createdAt} for row in rows]
+
+
+@router.post("/registrations/{student_id}/approve")
+def approve_registration(student_id: str, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
+    student = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
+    if not student:
+        raise HTTPException(status_code=404, detail="Registration not found")
+    user = student.user
+    if user.accountStatus != "PENDING":
+        conflict("Registration is no longer pending")
+    user.active = True
+    user.approved = True
+    user.accountStatus = "ACTIVE"
+    write_audit(db, "STUDENT_REGISTRATION_APPROVED", {"studentId": student.id}, admin.id, client_ip(request))
+    db.commit()
+    return {"ok": True, "accountStatus": user.accountStatus}
+
+
+@router.post("/registrations/{student_id}/reject")
+def reject_registration(student_id: str, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
+    student = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
+    if not student:
+        raise HTTPException(status_code=404, detail="Registration not found")
+    user = student.user
+    if user.accountStatus != "PENDING":
+        conflict("Registration is no longer pending")
+    user.active = False
+    user.approved = False
+    user.accountStatus = "REJECTED"
+    write_audit(db, "STUDENT_REGISTRATION_REJECTED", {"studentId": student.id}, admin.id, client_ip(request))
+    db.commit()
+    return {"ok": True, "accountStatus": user.accountStatus}
+
 
 @router.get("/teachers")
-def list_teachers(db: DBSession = Depends(get_db), _admin=Admin):
-    rows = db.scalars(select(Teacher).options(selectinload(Teacher.user), selectinload(Teacher.classes)).order_by(Teacher.fullName)).all()
+def list_teachers(db: DBSession = Depends(get_db), admin=Admin):
+    stmt = select(Teacher).options(selectinload(Teacher.user), selectinload(Teacher.classes)).order_by(Teacher.fullName)
+    if admin.role == Role.SCHOOL_ADMIN:
+        stmt = stmt.where(Teacher.schoolId == admin.schoolId)
+    rows = db.scalars(stmt).all()
     return [{"id": row.id, "userId": row.userId, "fullName": row.fullName, "loginId": row.user.loginId,
              "active": row.user.active, "classes": [{"id": c.id, "name": c.name} for c in row.classes]} for row in rows]
 
@@ -135,20 +555,22 @@ def create_teacher(data: TeacherCreate, request: Request, db: DBSession = Depend
     if len(login_id) < 2 or len(full_name) < 2: raise HTTPException(400, "Teacher login ID and full name are required")
     if db.scalar(select(User).where(User.loginId == login_id)): conflict("Login ID already exists")
     password = data.password or random_temporary_password()
-    user = User(loginId=login_id, passwordHash=hash_password(password), role=Role.TEACHER, mustChangePw=data.password is None)
+    school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
+    user = User(loginId=login_id, passwordHash=hash_password(password), role=Role.TEACHER,
+                schoolId=school_id, mustChangePw=data.password is None)
     db.add(user); db.flush()
-    teacher = Teacher(userId=user.id, fullName=full_name); db.add(teacher)
+    teacher = Teacher(userId=user.id, fullName=full_name, schoolId=school_id); db.add(teacher)
     write_audit(db, "TEACHER_CREATE", {"loginId": login_id}, admin.id, client_ip(request)); db.commit(); db.refresh(teacher)
     return {"id": teacher.id, "loginId": user.loginId, "fullName": teacher.fullName, "password": None if data.password else password}
 
 @router.get("/topics")
-def list_topics(subjectId: str | None = None, db: DBSession = Depends(get_db), _admin=Admin):
+def list_topics(subjectId: str | None = None, db: DBSession = Depends(get_db), _admin=QuizAdmin):
     stmt = select(Topic).options(selectinload(Topic.subject)).order_by(Topic.name)
     if subjectId: stmt = stmt.where(Topic.subjectId == subjectId)
     return [{"id": row.id, "name": row.name, "subjectId": row.subjectId, "subject": {"id": row.subject.id, "name": row.subject.name}} for row in db.scalars(stmt).all()]
 
 @router.post("/topics", status_code=201)
-def create_topic(data: dict, db: DBSession = Depends(get_db), admin=Admin):
+def create_topic(data: dict, db: DBSession = Depends(get_db), admin=QuizAdmin):
     name = str(data.get("name", "")).strip(); subject_id = str(data.get("subjectId", ""))
     if not name or not subject_id: raise HTTPException(400, "Topic name and subject are required")
     if not db.get(Subject, subject_id): raise HTTPException(400, "Subject not found")
@@ -158,7 +580,7 @@ def create_topic(data: dict, db: DBSession = Depends(get_db), admin=Admin):
     return {"id": row.id, "name": row.name, "subjectId": row.subjectId}
 
 @router.patch("/questions/{question_id}")
-def update_question(question_id: str, data: QuestionPatch, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def update_question(question_id: str, data: QuestionPatch, request: Request, db: DBSession = Depends(get_db), admin=QuizAdmin):
     row = db.get(Question, question_id)
     if not row: raise HTTPException(404, "Question not found")
     changes = data.model_dump(exclude_unset=True)
@@ -172,7 +594,7 @@ def update_question(question_id: str, data: QuestionPatch, request: Request, db:
     return {"id": row.id, "status": row.status.value}
 
 @router.delete("/questions/{question_id}")
-def delete_question(question_id: str, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def delete_question(question_id: str, request: Request, db: DBSession = Depends(get_db), admin=QuizAdmin):
     row = db.get(Question, question_id)
     if not row:
         raise HTTPException(404, "Question not found")
@@ -184,13 +606,13 @@ def delete_question(question_id: str, request: Request, db: DBSession = Depends(
     return {"ok": True}
 
 @router.get("/rounds/{round_id}/participants")
-def list_round_participants(round_id: str, db: DBSession = Depends(get_db), _admin=Admin):
+def list_round_participants(round_id: str, db: DBSession = Depends(get_db), _admin=QuizAdmin):
     if not db.get(CompetitionRound, round_id): raise HTTPException(404, "Competition round not found")
     rows = db.scalars(select(CompetitionParticipant).options(selectinload(CompetitionParticipant.student).selectinload(Student.schoolClass)).where(CompetitionParticipant.roundId == round_id).order_by(CompetitionParticipant.studentId)).all()
     return [{"id": row.id, "studentId": row.studentId, "qualified": row.qualified, "student": {"id": row.student.id, "studentCode": row.student.studentCode, "fullName": row.student.fullName, "class": row.student.schoolClass.name}} for row in rows]
 
 @router.post("/rounds/{round_id}/participants", status_code=201)
-def add_round_participants(round_id: str, data: RoundParticipantsInput, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def add_round_participants(round_id: str, data: RoundParticipantsInput, request: Request, db: DBSession = Depends(get_db), admin=QuizAdmin):
     if not db.get(CompetitionRound, round_id): raise HTTPException(404, "Competition round not found")
     added = 0
     for student_id in set(data.studentIds):
@@ -201,14 +623,14 @@ def add_round_participants(round_id: str, data: RoundParticipantsInput, request:
     return {"added": added}
 
 @router.patch("/rounds/{round_id}/participants/{student_id}")
-def update_round_participant(round_id: str, student_id: str, data: dict, db: DBSession = Depends(get_db), admin=Admin):
+def update_round_participant(round_id: str, student_id: str, data: dict, db: DBSession = Depends(get_db), admin=QuizAdmin):
     row = db.scalar(select(CompetitionParticipant).where(CompetitionParticipant.roundId == round_id, CompetitionParticipant.studentId == student_id))
     if not row: raise HTTPException(404, "Competition participant not found")
     row.qualified = bool(data.get("qualified")); db.commit()
     return {"roundId": round_id, "studentId": student_id, "qualified": row.qualified}
 
 @router.post("/class-scores/recalculate")
-def recalculate_class_scores(data: dict, db: DBSession = Depends(get_db), admin=Admin):
+def recalculate_class_scores(data: dict, db: DBSession = Depends(get_db), admin=QuizAdmin):
     round_id = data.get("roundId")
     if round_id:
         round_row = db.get(CompetitionRound, round_id)
@@ -236,12 +658,12 @@ def recalculate_class_scores(data: dict, db: DBSession = Depends(get_db), admin=
     return sorted(summaries, key=lambda row: (-row["points"], row["classId"]))
 
 @router.get("/certificates")
-def list_certificates(db: DBSession = Depends(get_db), _admin=Admin):
+def list_certificates(db: DBSession = Depends(get_db), _admin=StudentAdmin):
     rows = db.scalars(select(Certificate).options(selectinload(Certificate.student)).order_by(Certificate.issuedAt.desc())).all()
     return [{"id": row.id, "code": row.code, "studentId": row.studentId, "studentName": row.student.fullName, "studentCode": row.student.studentCode, "achievement": row.achievement, "issuedAt": row.issuedAt} for row in rows]
 
 @router.post("/certificates", status_code=201)
-def issue_certificate(data: CertificateCreate, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def issue_certificate(data: CertificateCreate, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     student = db.get(Student, data.studentId)
     if not student: raise HTTPException(404, "Student not found")
     code = uuid4().hex[:12].upper()
@@ -261,24 +683,33 @@ def overview(db: DBSession = Depends(get_db), _admin=Admin):
     }
 
 @router.get("/classes")
-def list_classes(db: DBSession = Depends(get_db), _admin=Admin):
-    rows = db.scalars(select(SchoolClass).options(selectinload(SchoolClass.teacher), selectinload(SchoolClass.students)).order_by(SchoolClass.name)).all()
+def list_classes(db: DBSession = Depends(get_db), admin=StudentAdmin):
+    stmt = select(SchoolClass).options(selectinload(SchoolClass.teacher), selectinload(SchoolClass.students)).order_by(SchoolClass.name)
+    if admin.role == Role.SCHOOL_ADMIN:
+        stmt = stmt.where(SchoolClass.schoolId == admin.schoolId)
+    rows = db.scalars(stmt).all()
     return [class_payload(row, len(row.students)) for row in rows]
 
 @router.post("/classes", status_code=201)
-def create_class(data: ClassCreate, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def create_class(data: ClassCreate, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     class_name = data.name.strip()
     if len(class_name) < 2: raise HTTPException(400, "Class name is required")
-    if db.scalar(select(SchoolClass).where(SchoolClass.name == class_name)):
+    school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
+    existing_stmt = select(SchoolClass).where(SchoolClass.name == class_name)
+    if school_id:
+        existing_stmt = existing_stmt.where(SchoolClass.schoolId == school_id)
+    if db.scalar(existing_stmt):
         conflict("A class with this name already exists")
-    row = SchoolClass(name=class_name, category=data.category)
+    if admin.role == Role.SCHOOL_ADMIN and not school_id:
+        raise HTTPException(403, "School account is not assigned to a school")
+    row = SchoolClass(name=class_name, category=data.category, schoolId=school_id)
     db.add(row)
     write_audit(db, "CLASS_CREATE", data.model_dump(), admin.id, client_ip(request))
     db.commit(); db.refresh(row)
     return class_payload(row, 0)
 
 @router.patch("/classes/{class_id}")
-def update_class(class_id: str, data: ClassPatch, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def update_class(class_id: str, data: ClassPatch, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     row = db.get(SchoolClass, class_id)
     if not row: raise HTTPException(404, "Class not found")
     values = data.model_dump(exclude_unset=True)
@@ -295,7 +726,7 @@ def update_class(class_id: str, data: ClassPatch, request: Request, db: DBSessio
     return class_payload(row)
 
 @router.delete("/classes/{class_id}")
-def delete_class(class_id: str, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def delete_class(class_id: str, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     row = db.get(SchoolClass, class_id)
     if not row: raise HTTPException(404, "Class not found")
     if row.students or row.exams: conflict("This class has students or exams. Move or remove them first.")
@@ -303,9 +734,11 @@ def delete_class(class_id: str, request: Request, db: DBSession = Depends(get_db
     return {"ok": True}
 
 @router.get("/students")
-def list_students(q: str = "", classId: str = "", sort: Literal["fullName", "studentCode", "class"] = "fullName", dir: Literal["asc", "desc"] = "asc", page: int = 1, db: DBSession = Depends(get_db), _admin=Admin):
+def list_students(q: str = "", classId: str = "", sort: Literal["fullName", "studentCode", "class"] = "fullName", dir: Literal["asc", "desc"] = "asc", page: int = 1, db: DBSession = Depends(get_db), admin=StudentAdmin):
     page = max(1, page); page_size = 20
     stmt = select(Student).join(Student.user).join(Student.schoolClass).options(selectinload(Student.user), selectinload(Student.schoolClass))
+    if admin.role == Role.SCHOOL_ADMIN:
+        stmt = stmt.where(Student.schoolId == admin.schoolId)
     if classId: stmt = stmt.where(Student.classId == classId)
     if q.strip():
         term = f"%{q.strip()}%"
@@ -317,23 +750,34 @@ def list_students(q: str = "", classId: str = "", sort: Literal["fullName", "stu
     return {"rows": [{**student_payload(s), "classId": s.classId} for s in rows], "total": total, "page": page, "pageSize": page_size}
 
 @router.post("/students", status_code=201)
-def create_student(data: StudentCreate, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def create_student(data: StudentCreate, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     student_code = data.studentCode.strip(); full_name = data.fullName.strip()
+    username = (data.username or "").strip() or student_code
+    school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
+    if admin.role == Role.SCHOOL_ADMIN and not school_id:
+        raise HTTPException(403, "School account is not assigned to a school")
     if len(student_code) < 2 or len(full_name) < 2: raise HTTPException(400, "Student ID and full name are required")
     if not db.get(SchoolClass, data.classId): raise HTTPException(400, "Selected class does not exist")
-    if db.scalar(select(User).where(User.loginId == student_code)) or db.scalar(select(Student).where(Student.studentCode == student_code)):
+    if db.scalar(select(User).where(User.loginId == username)):
+        conflict("Username already exists")
+    if db.scalar(select(Student).where(Student.studentCode == student_code)):
         conflict("Student ID already exists")
+    if data.email and db.scalar(select(User.id).where(func.lower(User.email) == data.email.strip().lower())):
+        conflict("Email already exists")
     password = data.password or random_temporary_password()
-    user = User(loginId=student_code, passwordHash=hash_password(password), role=Role.STUDENT, mustChangePw=data.password is None)
+    user = User(loginId=username, email=data.email, phone=data.phone, schoolId=school_id,
+                passwordHash=hash_password(password), role=Role.STUDENT, mustChangePw=data.password is None)
     db.add(user); db.flush()
-    student = Student(userId=user.id, studentCode=student_code, fullName=full_name, gender=data.gender, classId=data.classId)
+    student = Student(userId=user.id, studentCode=student_code, fullName=full_name, gender=data.gender,
+                      classId=data.classId, classArm=data.classArm, academicSession=data.academicSession,
+                      schoolId=school_id)
     db.add(student); db.flush()
     write_audit(db, "STUDENT_CREATE", {"studentCode": student_code, "classId": data.classId}, admin.id, client_ip(request))
     db.commit()
     return {"id": student.id, "studentCode": student.studentCode, "password": None if data.password else password}
 
 @router.patch("/students/{student_id}")
-def update_student(student_id: str, data: StudentPatch, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def update_student(student_id: str, data: StudentPatch, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     row = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
     if not row: raise HTTPException(404, "Student not found")
     values = data.model_dump(exclude_unset=True)
@@ -352,7 +796,7 @@ def update_student(student_id: str, data: StudentPatch, request: Request, db: DB
     return {"id": row.id}
 
 @router.post("/students/{student_id}/reset-password")
-def reset_student_password(student_id: str, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def reset_student_password(student_id: str, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     row = db.scalar(select(Student).options(selectinload(Student.user)).where(Student.id == student_id))
     if not row: raise HTTPException(404, "Student not found")
     password = random_temporary_password()
@@ -363,7 +807,7 @@ def reset_student_password(student_id: str, request: Request, db: DBSession = De
     return {"studentCode": row.studentCode, "password": password}
 
 @router.post("/students/import")
-def import_students(data: dict, request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def import_students(data: dict, request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     csv_text = data.get("csv")
     if not isinstance(csv_text, str) or len(csv_text) > 1_000_000: raise HTTPException(400, "Invalid CSV upload")
     reader = csv.DictReader(io.StringIO(csv_text))
@@ -401,7 +845,7 @@ def import_students(data: dict, request: Request, db: DBSession = Depends(get_db
     return {"created": created, "skipped": skipped}
 
 @router.get("/students/export")
-def export_students(request: Request, db: DBSession = Depends(get_db), admin=Admin):
+def export_students(request: Request, db: DBSession = Depends(get_db), admin=StudentAdmin):
     rows = db.scalars(select(Student).join(Student.schoolClass).options(selectinload(Student.schoolClass), selectinload(Student.user)).order_by(SchoolClass.name, Student.fullName)).all()
     out = io.StringIO(); writer = csv.DictWriter(out, fieldnames=["studentCode", "fullName", "class", "gender", "active"]); writer.writeheader()
     safe = lambda value: ("'" + value) if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
@@ -411,11 +855,11 @@ def export_students(request: Request, db: DBSession = Depends(get_db), admin=Adm
     return Response(content=out.getvalue(), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=students.csv"})
 
 @router.get("/subjects")
-def list_subjects(db: DBSession = Depends(get_db), _admin=Admin):
+def list_subjects(db: DBSession = Depends(get_db), _admin=QuizAdmin):
     return [{"id": s.id, "name": s.name} for s in db.scalars(select(Subject).order_by(Subject.name)).all()]
 
 @router.post("/subjects", status_code=201)
-def create_subject(data: dict, db: DBSession = Depends(get_db), admin=Admin):
+def create_subject(data: dict, db: DBSession = Depends(get_db), admin=QuizAdmin):
     name = str(data.get("name", "")).strip()
     if not 2 <= len(name) <= 160: raise HTTPException(400, "Subject name must contain 2 to 160 characters")
     if db.scalar(select(Subject).where(Subject.name == name)): conflict("Subject already exists")
@@ -423,8 +867,10 @@ def create_subject(data: dict, db: DBSession = Depends(get_db), admin=Admin):
     return {"id": row.id, "name": row.name}
 
 @router.get("/questions")
-def list_questions(status: str | None = None, db: DBSession = Depends(get_db), _admin=Admin):
+def list_questions(status: str | None = None, db: DBSession = Depends(get_db), admin=QuizAdmin):
     stmt = select(Question).options(selectinload(Question.subject), selectinload(Question.topic), selectinload(Question.options)).order_by(Question.id.desc())
+    if admin.role == Role.SCHOOL_ADMIN:
+        stmt = stmt.where(Question.schoolId == admin.schoolId)
     if status in ("APPROVED", "DRAFT"): stmt = stmt.where(Question.status == QStatus(status))
     return [question_admin_payload(row) for row in db.scalars(stmt).all()]
 
@@ -692,15 +1138,20 @@ def create_question(data: QuestionCreate, request: Request, db: DBSession = Depe
     if len({item.label for item in data.options}) != 4: raise HTTPException(400, "Option labels must be unique")
     if any(not item.text.strip() for item in data.options): raise HTTPException(400, "All option texts are required")
     if not db.get(Subject, data.subjectId): raise HTTPException(400, "Subject not found")
-    if not db.get(SchoolClass, data.classId): raise HTTPException(400, "Class not found")
+    school_class = db.get(SchoolClass, data.classId)
+    if not school_class: raise HTTPException(400, "Class not found")
+    if admin.role == Role.SCHOOL_ADMIN and school_class.schoolId != admin.schoolId:
+        raise HTTPException(403, "Class belongs to another school")
     topic = None
     if data.topic and data.topic.strip():
         topic = db.scalar(select(Topic).where(Topic.subjectId == data.subjectId, Topic.name == data.topic.strip()))
         if not topic:
             topic = Topic(subjectId=data.subjectId, name=data.topic.strip()); db.add(topic); db.flush()
+    school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
     clean_text = data.text.strip()
     if len(clean_text) < 4: raise HTTPException(400, "Question text is required")
     row = Question(text=clean_text, type=data.type, subjectId=data.subjectId, classId=data.classId,
+                   schoolId=school_id,
                    topicId=topic.id if topic else None, difficulty=data.difficulty, marks=data.marks,
                    seconds=data.seconds, explanation=data.explanation, imageUrl=data.imageUrl or None,
                    status=QStatus.APPROVED, options=[QuestionOption(label=item.label, text=item.text.strip(), isCorrect=item.isCorrect) for item in data.options])
@@ -710,18 +1161,25 @@ def create_question(data: QuestionCreate, request: Request, db: DBSession = Depe
     return question_admin_payload(row)
 
 @router.get("/examinations")
-def list_examinations(db: DBSession = Depends(get_db), _admin=Admin):
+def list_examinations(db: DBSession = Depends(get_db), admin=Admin):
     stmt = select(Examination).options(selectinload(Examination.schoolClass), selectinload(Examination.round), selectinload(Examination.questions), selectinload(Examination.sessions), selectinload(Examination.results)).order_by(Examination.startsAt.desc())
+    if admin.role == Role.SCHOOL_ADMIN:
+        stmt = stmt.where(Examination.schoolId == admin.schoolId)
     return [exam_payload(row, True) for row in db.scalars(stmt).all()]
 
 @router.post("/examinations", status_code=201)
 def create_examination(data: ExamCreate, request: Request, db: DBSession = Depends(get_db), admin=Admin):
     if data.endsAt <= data.startsAt: raise HTTPException(400, "Invalid examination schedule")
-    if not db.get(SchoolClass, data.classId): raise HTTPException(400, "Class not found")
+    school_class = db.get(SchoolClass, data.classId)
+    if not school_class: raise HTTPException(400, "Class not found")
+    if admin.role == Role.SCHOOL_ADMIN and school_class.schoolId != admin.schoolId:
+        raise HTTPException(403, "Class belongs to another school")
     if data.subjectId:
         if not db.get(Subject, data.subjectId): raise HTTPException(400, "Subject not found")
     if data.roundId and not db.get(CompetitionRound, data.roundId): raise HTTPException(400, "Competition round not found")
     pool_query = select(Question).where(Question.classId == data.classId, Question.status == QStatus.APPROVED)
+    if admin.role == Role.SCHOOL_ADMIN:
+        pool_query = pool_query.where(Question.schoolId == admin.schoolId)
     if data.subjectId:
         pool_query = pool_query.where(Question.subjectId == data.subjectId)
     pool = db.scalars(pool_query).all()
@@ -732,6 +1190,7 @@ def create_examination(data: ExamCreate, request: Request, db: DBSession = Depen
     exam_title = data.title.strip()
     if len(exam_title) < 3: raise HTTPException(400, "Examination title is required")
     row = Examination(title=exam_title, classId=data.classId, subjectId=data.subjectId, roundId=data.roundId,
+        schoolId=admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None,
         durationMin=data.durationMin, startsAt=data.startsAt, endsAt=data.endsAt,
         status=ExamStatus.SCHEDULED, negativeMarking=data.negativeMarking,
         shuffleQuestions=data.shuffleQuestions, shuffleOptions=data.shuffleOptions,

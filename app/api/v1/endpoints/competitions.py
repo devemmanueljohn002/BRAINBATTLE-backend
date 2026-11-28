@@ -14,7 +14,7 @@ from app.services.audit import write_audit
 from app.services.live_events import live_events
 
 router = APIRouter(prefix="/competitions", tags=["Live Competitions"])
-admin_only = require_roles(Role.ADMIN)
+admin_only = require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN)
 
 class CompetitionCreate(BaseModel):
     name: str = Field(min_length=3, max_length=180)
@@ -51,7 +51,7 @@ class AnswerSubmit(BaseModel):
 
 
 def admin_check(user: User):
-    if user.role != Role.ADMIN:
+    if user.role not in {Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN}:
         raise HTTPException(403, "Administrator access required")
 
 
@@ -112,7 +112,8 @@ def competition_payload(db: DBSession, comp: LiveCompetition):
 @router.post("")
 def create_competition(data: CompetitionCreate, request: Request, db: DBSession = Depends(get_db), user: User = Depends(admin_only)):
     comp = LiveCompetition(name=data.name.strip(), description=data.description, format=data.format,
-        status="DRAFT", scheduledAt=None, settings=data.settings, createdBy=user.id)
+        status="DRAFT", scheduledAt=None, settings=data.settings, createdBy=user.id,
+        schoolId=user.schoolId if user.role == Role.SCHOOL_ADMIN else None)
     if data.scheduledAt:
         from datetime import datetime
         try: comp.scheduledAt = datetime.fromisoformat(data.scheduledAt.replace("Z", "+00:00")).replace(tzinfo=None)
@@ -123,6 +124,8 @@ def create_competition(data: CompetitionCreate, request: Request, db: DBSession 
 @router.get("")
 def list_competitions(db: DBSession = Depends(get_db), user: User = Depends(get_current_user)):
     stmt=select(LiveCompetition).order_by(LiveCompetition.createdAt.desc())
+    if user.role == Role.SCHOOL_ADMIN:
+        stmt = stmt.where(LiveCompetition.schoolId == user.schoolId)
     if user.role == Role.STUDENT:
         student=db.scalar(select(Student).where(Student.userId==user.id))
         if not student: return []
@@ -135,6 +138,8 @@ def list_competitions(db: DBSession = Depends(get_db), user: User = Depends(get_
 def get_competition(competition_id: str, db: DBSession = Depends(get_db), user: User = Depends(get_current_user)):
     comp = db.get(LiveCompetition, competition_id)
     if not comp: raise HTTPException(404, "Competition not found")
+    if user.role == Role.SCHOOL_ADMIN and comp.schoolId != user.schoolId:
+        raise HTTPException(403, "Competition belongs to another school")
     if user.role == Role.STUDENT:
         student=db.scalar(select(Student).where(Student.userId==user.id))
         contestant=db.scalar(select(LiveContestant).where(LiveContestant.competitionId==comp.id,LiveContestant.studentId==(student.id if student else ""),LiveContestant.active.is_(True)))

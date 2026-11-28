@@ -13,9 +13,11 @@ def seed():
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.loginId == settings.admin_login))
         if not user:
-            user = User(loginId=settings.admin_login, passwordHash=hash_password(settings.admin_password), role=Role.ADMIN)
+            user = User(loginId=settings.admin_login, passwordHash=hash_password(settings.admin_password), role=Role.SUPER_ADMIN)
             db.add(user); db.flush()
-        elif user.role != Role.ADMIN:
+        elif user.role in {Role.ADMIN, Role.SCHOOL_ADMIN}:
+            user.role = Role.SUPER_ADMIN
+        elif user.role != Role.SUPER_ADMIN:
             raise SystemExit("ADMIN_LOGIN is already assigned to a non-administrator account. Choose a different login ID.")
         if not db.scalar(select(Administrator).where(Administrator.userId == user.id)):
             db.add(Administrator(userId=user.id, fullName="Administrator"))

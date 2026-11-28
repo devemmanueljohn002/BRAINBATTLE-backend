@@ -9,7 +9,12 @@ depends_on = None
 
 
 def upgrade():
-    op.create_table(
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    existing_tables = set(inspector.get_table_names())
+
+    if "SpeedChallenge" not in existing_tables:
+        op.create_table(
         "SpeedChallenge",
         sa.Column("id", sa.String(), nullable=False),
         sa.Column("name", sa.String(length=180), nullable=False),
@@ -36,12 +41,17 @@ def upgrade():
         sa.ForeignKeyConstraint(["classId"], ["SchoolClass.id"]),
         sa.ForeignKeyConstraint(["subjectId"], ["Subject.id"]),
         sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index("ix_SpeedChallenge_status", "SpeedChallenge", ["status"])
-    op.create_index("SpeedChallenge_classId_status_idx", "SpeedChallenge", ["classId", "status"])
-    op.create_index("SpeedChallenge_subjectId_idx", "SpeedChallenge", ["subjectId"])
+        )
+    existing_indexes = {index["name"] for index in inspector.get_indexes("SpeedChallenge")} if "SpeedChallenge" in existing_tables else set()
+    if "ix_SpeedChallenge_status" not in existing_indexes:
+        op.create_index("ix_SpeedChallenge_status", "SpeedChallenge", ["status"])
+    if "SpeedChallenge_classId_status_idx" not in existing_indexes:
+        op.create_index("SpeedChallenge_classId_status_idx", "SpeedChallenge", ["classId", "status"])
+    if "SpeedChallenge_subjectId_idx" not in existing_indexes:
+        op.create_index("SpeedChallenge_subjectId_idx", "SpeedChallenge", ["subjectId"])
 
-    op.create_table(
+    if "SpeedChallengeAttempt" not in existing_tables:
+        op.create_table(
         "SpeedChallengeAttempt",
         sa.Column("id", sa.String(), nullable=False),
         sa.Column("challengeId", sa.String(), nullable=False),
@@ -58,16 +68,18 @@ def upgrade():
         sa.ForeignKeyConstraint(["challengeId"], ["SpeedChallenge.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["studentId"], ["Student.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index("ix_SpeedChallengeAttempt_challengeId", "SpeedChallengeAttempt", ["challengeId"])
-    op.create_index("ix_SpeedChallengeAttempt_studentId", "SpeedChallengeAttempt", ["studentId"])
-    op.create_index(
-        "SpeedChallengeAttempt_studentId_completedAt_idx",
-        "SpeedChallengeAttempt",
-        ["studentId", "completedAt"],
-    )
+        )
+    for index_name, columns in (
+        ("ix_SpeedChallengeAttempt_challengeId", ["challengeId"]),
+        ("ix_SpeedChallengeAttempt_studentId", ["studentId"]),
+        ("SpeedChallengeAttempt_studentId_completedAt_idx", ["studentId", "completedAt"]),
+    ):
+        existing = {index["name"] for index in sa.inspect(bind).get_indexes("SpeedChallengeAttempt")} if "SpeedChallengeAttempt" in existing_tables else set()
+        if index_name not in existing:
+            op.create_index(index_name, "SpeedChallengeAttempt", columns)
 
-    op.create_table(
+    if "SpeedChallengeAnswer" not in existing_tables:
+        op.create_table(
         "SpeedChallengeAnswer",
         sa.Column("id", sa.String(), nullable=False),
         sa.Column("attemptId", sa.String(), nullable=False),
@@ -85,8 +97,10 @@ def upgrade():
             "questionId",
             name="SpeedChallengeAnswer_attemptId_questionId_key",
         ),
-    )
-    op.create_index("ix_SpeedChallengeAnswer_attemptId", "SpeedChallengeAnswer", ["attemptId"])
+        )
+    existing_answer_indexes = {index["name"] for index in sa.inspect(bind).get_indexes("SpeedChallengeAnswer")} if "SpeedChallengeAnswer" in existing_tables else set()
+    if "ix_SpeedChallengeAnswer_attemptId" not in existing_answer_indexes:
+        op.create_index("ix_SpeedChallengeAnswer_attemptId", "SpeedChallengeAnswer", ["attemptId"])
 
 
 def downgrade():

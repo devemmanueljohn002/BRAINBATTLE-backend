@@ -21,14 +21,22 @@ def get_current_user(request: Request, db: DBSession = Depends(get_db)) -> User:
             db.commit()
         raise unauthorized()
     user = db.get(User, session.userId)
-    if not user or not user.active:
+    if not user or not user.active or not user.approved or user.accountStatus != "ACTIVE":
         raise unauthorized()
+    if user.schoolId and user.role != Role.SUPER_ADMIN:
+        from app.models import School
+        school = db.get(School, user.schoolId)
+        if not school or school.accessStatus in {"SUSPENDED", "EXPIRED"}:
+            raise forbidden("This school account is not currently active")
     return user
 
 
 def require_roles(*roles: Role):
     def dependency(user: User = Depends(get_current_user)) -> User:
-        if user.role not in roles:
+        allowed_roles = set(roles)
+        if Role.ADMIN in allowed_roles:
+            allowed_roles.add(Role.SUPER_ADMIN)
+        if user.role not in allowed_roles:
             raise forbidden()
         return user
     return dependency

@@ -81,7 +81,8 @@ def student_dashboard(db: DBSession = Depends(get_db), user: User = StudentUser)
     ).order_by(ExaminationResult.id.desc()).limit(10)).all()
     return {
         "student": {"id": student.id, "studentCode": student.studentCode, "fullName": student.fullName,
-                    "class": {"id": student.schoolClass.id, "name": student.schoolClass.name}},
+                    "class": {"id": student.schoolClass.id, "name": student.schoolClass.name},
+                    "classArm": student.classArm, "academicSession": student.academicSession},
         "exams": [{**exam_payload(exam), "_count": {"questions": len(exam.questions)}} for exam in exams],
         "results": [{"id": r.id, "score": r.score, "total": r.total, "timeSeconds": r.timeSeconds,
                      "exam": {"id": r.exam.id, "title": r.exam.title, "endsAt": r.exam.endsAt}} for r in results],

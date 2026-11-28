@@ -29,7 +29,7 @@ from app.models import (
 from app.services.audit import write_audit
 
 router = APIRouter(tags=["60-Second Speed Challenge"])
-Admin = Depends(require_roles(Role.ADMIN))
+Admin = Depends(require_roles(Role.SUPER_ADMIN, Role.ADMIN, Role.SCHOOL_ADMIN))
 StudentUser = Depends(require_roles(Role.STUDENT))
 
 
@@ -313,15 +313,19 @@ def _leaderboard(db: DBSession, challenge: SpeedChallenge, limit: int = 10) -> l
 
 
 @router.get("/admin/speed-challenges")
-def admin_list_challenges(db: DBSession = Depends(get_db), _admin: User = Admin):
-    rows = db.scalars(select(SpeedChallenge).order_by(SpeedChallenge.updatedAt.desc())).all()
+def admin_list_challenges(db: DBSession = Depends(get_db), admin: User = Admin):
+    stmt = select(SpeedChallenge).order_by(SpeedChallenge.updatedAt.desc())
+    if admin.role == Role.SCHOOL_ADMIN:
+        stmt = stmt.where(SpeedChallenge.schoolId == admin.schoolId)
+    rows = db.scalars(stmt).all()
     return [_admin_payload(db, row) for row in rows]
 
 
 @router.post("/admin/speed-challenges", status_code=201)
 def admin_create_challenge(data: ChallengeInput, request: Request, db: DBSession = Depends(get_db), admin: User = Admin):
     _validate_references(db, data.classId, data.subjectId, data.topicIds)
-    challenge = SpeedChallenge(**data.model_dump())
+    school_id = admin.schoolId if admin.role == Role.SCHOOL_ADMIN else None
+    challenge = SpeedChallenge(**data.model_dump(), schoolId=school_id)
     db.add(challenge)
     db.flush()
     write_audit(db, "SPEED_CHALLENGE_CREATE", {"challengeId": challenge.id}, admin.id, client_ip(request))
@@ -372,7 +376,8 @@ def student_list_challenges(db: DBSession = Depends(get_db), user: User = Studen
     now = utcnow()
     challenges = db.scalars(
         select(SpeedChallenge)
-        .where(SpeedChallenge.classId == student.classId, SpeedChallenge.status == "ACTIVE")
+        .where(SpeedChallenge.classId == student.classId, SpeedChallenge.status == "ACTIVE",
+               SpeedChallenge.schoolId == user.schoolId)
         .order_by(SpeedChallenge.name)
     ).all()
     result = []
@@ -414,7 +419,7 @@ def student_list_challenges(db: DBSession = Depends(get_db), user: User = Studen
 def student_get_challenge(challenge_id: str, db: DBSession = Depends(get_db), user: User = StudentUser):
     student = _student_for_user(db, user)
     challenge = db.get(SpeedChallenge, challenge_id)
-    if not challenge or challenge.classId != student.classId or challenge.status != "ACTIVE":
+    if not challenge or challenge.classId != student.classId or challenge.schoolId != user.schoolId or challenge.status != "ACTIVE":
         raise HTTPException(404, "Speed challenge is unavailable")
     now = utcnow()
     if (challenge.startsAt and challenge.startsAt > now) or (challenge.endsAt and challenge.endsAt <= now):
@@ -446,7 +451,7 @@ def student_start_challenge(challenge_id: str, db: DBSession = Depends(get_db), 
     student = _student_for_user(db, user)
     challenge = db.get(SpeedChallenge, challenge_id)
     now = utcnow()
-    if not challenge or challenge.classId != student.classId or challenge.status != "ACTIVE":
+    if not challenge or challenge.classId != student.classId or challenge.schoolId != user.schoolId or challenge.status != "ACTIVE":
         raise HTTPException(404, "Speed challenge is unavailable")
     if (challenge.startsAt and challenge.startsAt > now) or (challenge.endsAt and challenge.endsAt <= now):
         raise HTTPException(409, "Speed challenge is outside its availability window")

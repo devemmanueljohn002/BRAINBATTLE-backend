@@ -13,7 +13,12 @@ def new_id() -> str:
 
 
 class Role(str, Enum):
+    SUPER_ADMIN = "SUPER_ADMIN"
     ADMIN = "ADMIN"
+    SCHOOL_ADMIN = "SCHOOL_ADMIN"
+    PLATFORM_SUPPORT = "PLATFORM_SUPPORT"
+    QUIZ_MANAGER = "QUIZ_MANAGER"
+    STUDENT_MANAGER = "STUDENT_MANAGER"
     TEACHER = "TEACHER"
     STUDENT = "STUDENT"
 
@@ -59,18 +64,57 @@ class RoundType(str, Enum):
 def enum_col(enum_cls):
     return SAEnum(enum_cls, native_enum=False, values_callable=lambda cls: [e.value for e in cls], length=32)
 
+class School(Base):
+    __tablename__ = "School"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    name: Mapped[str] = mapped_column(String(200), unique=True)
+    abbreviation: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    schoolType: Mapped[str] = mapped_column(String(80), default="PRIVATE")
+    address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lga: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    website: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    logoUrl: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    motto: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    accessStatus: Mapped[str] = mapped_column(String(20), default="TRIAL", index=True)
+    subscriptionPlan: Mapped[str] = mapped_column(String(80), default="TRIAL")
+    subscriptionStart: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    subscriptionExpiresAt: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    studentLimit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    teacherLimit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    features: Mapped[dict | list | None] = mapped_column(JSON, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lastStatusChange: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updatedBy: Mapped[str | None] = mapped_column(String, nullable=True)
+    createdAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updatedAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+    users: Mapped[list[User]] = relationship(back_populates="school")
+
 class User(Base):
     __tablename__ = "User"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     loginId: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    email: Mapped[str | None] = mapped_column(String(254), unique=True, index=True, nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
     passwordHash: Mapped[str] = mapped_column(String(255))
     role: Mapped[Role] = mapped_column(enum_col(Role))
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    approved: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    accountStatus: Mapped[str] = mapped_column(String(20), default="ACTIVE", nullable=False)
     mustChangePw: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    passwordResetTokenHash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    passwordResetExpiresAt: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="SET NULL"), nullable=True, index=True)
     createdAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updatedAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
     student: Mapped[Student | None] = relationship(back_populates="user", uselist=False)
     teacher: Mapped[Teacher | None] = relationship(back_populates="user", uselist=False)
     admin: Mapped[Administrator | None] = relationship(back_populates="user", uselist=False)
+    school: Mapped[School | None] = relationship(back_populates="users")
     sessions: Mapped[list[Session]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
 class Administrator(Base):
@@ -85,28 +129,34 @@ class Teacher(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     userId: Mapped[str] = mapped_column(ForeignKey("User.id"), unique=True)
     fullName: Mapped[str] = mapped_column(String(160))
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="SET NULL"), nullable=True, index=True)
     user: Mapped[User] = relationship(back_populates="teacher")
     classes: Mapped[list[SchoolClass]] = relationship(back_populates="teacher")
 
 class SchoolClass(Base):
     __tablename__ = "SchoolClass"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
-    name: Mapped[str] = mapped_column(String(20), unique=True)
+    name: Mapped[str] = mapped_column(String(20))
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="CASCADE"), nullable=True, index=True)
     category: Mapped[str] = mapped_column(String(32))
     teacherId: Mapped[str | None] = mapped_column(ForeignKey("Teacher.id", ondelete="SET NULL"), nullable=True)
     teacher: Mapped[Teacher | None] = relationship(back_populates="classes")
     students: Mapped[list[Student]] = relationship(back_populates="schoolClass")
     exams: Mapped[list[Examination]] = relationship(back_populates="schoolClass")
     scores: Mapped[list[ClassScore]] = relationship(back_populates="schoolClass")
+    __table_args__ = (UniqueConstraint("schoolId", "name", name="SchoolClass_schoolId_name_key"),)
 
 class Student(Base):
     __tablename__ = "Student"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     userId: Mapped[str] = mapped_column(ForeignKey("User.id"), unique=True)
-    studentCode: Mapped[str] = mapped_column(String(40), unique=True)
+    studentCode: Mapped[str] = mapped_column(String(40))
     fullName: Mapped[str] = mapped_column(String(120))
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="CASCADE"), nullable=True, index=True)
     gender: Mapped[str | None] = mapped_column(String(8), nullable=True)
     photoUrl: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    classArm: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    academicSession: Mapped[str | None] = mapped_column(String(32), nullable=True)
     classId: Mapped[str] = mapped_column(ForeignKey("SchoolClass.id"))
     isDemo: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     user: Mapped[User] = relationship(back_populates="student")
@@ -115,7 +165,10 @@ class Student(Base):
     results: Mapped[list[ExaminationResult]] = relationship(back_populates="student")
     participations: Mapped[list[CompetitionParticipant]] = relationship(back_populates="student")
     certificates: Mapped[list[Certificate]] = relationship(back_populates="student")
-    __table_args__ = (Index("Student_classId_idx", "classId"),)
+    __table_args__ = (
+        Index("Student_classId_idx", "classId"),
+        UniqueConstraint("schoolId", "studentCode", name="Student_schoolId_studentCode_key"),
+    )
 
 class Subject(Base):
     __tablename__ = "Subject"
@@ -137,6 +190,7 @@ class Question(Base):
     __tablename__ = "Question"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     text: Mapped[str] = mapped_column(Text)
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="CASCADE"), nullable=True, index=True)
     type: Mapped[QType] = mapped_column(enum_col(QType), default=QType.MCQ)
     subjectId: Mapped[str] = mapped_column(ForeignKey("Subject.id"))
     topicId: Mapped[str | None] = mapped_column(ForeignKey("Topic.id", ondelete="SET NULL"), nullable=True)
@@ -181,6 +235,7 @@ class Examination(Base):
     __tablename__ = "Examination"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     title: Mapped[str] = mapped_column(String(160))
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="CASCADE"), nullable=True, index=True)
     status: Mapped[ExamStatus] = mapped_column(enum_col(ExamStatus), default=ExamStatus.DRAFT)
     classId: Mapped[str] = mapped_column(ForeignKey("SchoolClass.id"))
     subjectId: Mapped[str | None] = mapped_column(ForeignKey("Subject.id"), nullable=True)
@@ -299,6 +354,7 @@ class AuditLog(Base):
     __tablename__ = "AuditLog"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     actorId: Mapped[str | None] = mapped_column(String, nullable=True)
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="SET NULL"), nullable=True, index=True)
     action: Mapped[str] = mapped_column(String(100))
     detail: Mapped[dict | list | None] = mapped_column(JSON, nullable=True)
     ip: Mapped[str | None] = mapped_column(String(80), nullable=True)
@@ -309,6 +365,7 @@ class SchoolSetting(Base):
     __tablename__ = "SchoolSetting"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     schoolName: Mapped[str] = mapped_column(String(200))
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="CASCADE"), nullable=True, index=True)
     contactEmail: Mapped[str | None] = mapped_column(String(254), nullable=True)
     phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
     logoUrl: Mapped[str | None] = mapped_column(String(2048), nullable=True)
@@ -336,6 +393,7 @@ class LiveCompetition(Base):
     __tablename__ = "LiveCompetition"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(180))
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="CASCADE"), nullable=True, index=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     format: Mapped[str] = mapped_column(String(32), default="INTER_CLASS")
     status: Mapped[str] = mapped_column(String(24), default="DRAFT", index=True)
@@ -438,6 +496,7 @@ class SpeedChallenge(Base):
     __tablename__ = "SpeedChallenge"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(180))
+    schoolId: Mapped[str | None] = mapped_column(ForeignKey("School.id", ondelete="CASCADE"), nullable=True, index=True)
     description: Mapped[str] = mapped_column(Text, default="")
     classId: Mapped[str] = mapped_column(ForeignKey("SchoolClass.id"))
     subjectId: Mapped[str] = mapped_column(ForeignKey("Subject.id"))

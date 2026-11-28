@@ -26,6 +26,12 @@ async def lifespan(_app: FastAPI):
     except Exception:
         # Health endpoints remain available so the database failure can be reported clearly.
         pass
+    if settings.app_env.lower() == "production":
+        try:
+            from app.db.seed import seed
+            seed()
+        except SystemExit:
+            pass
     yield
 
 app = FastAPI(title=settings.app_name, version="1.0.0", lifespan=lifespan,
@@ -116,7 +122,7 @@ async def examination_socket(websocket: WebSocket, exam_id: str):
             if not student or student.classId != exam.classId:
                 await websocket.close(code=4403)
                 return
-        elif user.role != Role.ADMIN:
+        elif user.role not in {Role.SUPER_ADMIN, Role.ADMIN, Role.QUIZ_MANAGER, Role.STUDENT_MANAGER}:
             await websocket.close(code=4403)
             return
         await examination_events.connect(exam_id, websocket)
@@ -160,7 +166,7 @@ async def live_competition_socket(websocket: WebSocket, competition_id: str):
             participant = db.scalar(select(LiveContestant).where(LiveContestant.competitionId == competition_id, LiveContestant.studentId == (student.id if student else ""), LiveContestant.active.is_(True)))
             if not participant:
                 await websocket.close(code=4403); return
-        elif user.role not in {Role.ADMIN, Role.TEACHER}:
+        elif user.role not in {Role.SUPER_ADMIN, Role.ADMIN, Role.QUIZ_MANAGER, Role.STUDENT_MANAGER, Role.TEACHER}:
             await websocket.close(code=4403); return
         await live_events.connect(competition_id, websocket)
         timer_remaining = comp.timerRemainingSeconds
