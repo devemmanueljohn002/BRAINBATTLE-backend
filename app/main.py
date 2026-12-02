@@ -1,10 +1,10 @@
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
+import logging
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.core.config import settings
 from app.api.v1.router import api_router
 from app.routers.questions import router as question_router
@@ -12,29 +12,14 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session as DBSession
 from app.db.session import SessionLocal
+from app.db.session import get_db
 from app.core.security import hash_session_token
 from app.models import Session, User, Role, Examination, Student
 from app.core.time import utcnow
-from app.db.base import Base
-from app.db.session import engine
 
+logger = logging.getLogger(__name__)
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    try:
-        Base.metadata.create_all(bind=engine)
-    except Exception:
-        # Health endpoints remain available so the database failure can be reported clearly.
-        pass
-    if settings.app_env.lower() == "production":
-        try:
-            from app.db.seed import seed
-            seed()
-        except SystemExit:
-            pass
-    yield
-
-app = FastAPI(title=settings.app_name, version="1.0.0", lifespan=lifespan,
+app = FastAPI(title=settings.app_name, version="1.0.0",
               docs_url="/docs", redoc_url="/redoc", openapi_url="/openapi.json")
 
 if settings.cors_origin_list:
@@ -60,15 +45,13 @@ def healthz():
     return {"status": "ok", "service": "BRAINBATTLE API"}
 
 @app.get("/health/db", tags=["Health"])
-def database_health():
-    db = SessionLocal()
+def database_health(db: DBSession = Depends(get_db)):
     try:
         db.execute(text("SELECT 1"))
         return {"status": "healthy", "database": "connected"}
-    except Exception:
+    except SQLAlchemyError:
+        logger.exception("Database health check failed")
         return JSONResponse(status_code=503, content={"status": "unhealthy", "database": "unavailable"})
-    finally:
-        db.close()
 
 app.include_router(api_router, prefix=settings.api_v1_prefix)
 

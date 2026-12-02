@@ -58,7 +58,7 @@ def upgrade():
     if not school_row:
         bind.execute(sa.text(
             'INSERT INTO "School" '
-            '(id,name,code,slug,schoolType,accessStatus,subscriptionPlan,features,createdAt,updatedAt) '
+            '("id","name","code","slug","schoolType","accessStatus","subscriptionPlan","features","createdAt","updatedAt") '
             "VALUES (:id,:name,:code,:slug,'LEGACY','ACTIVE','LEGACY',:features,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         ), {"id": legacy_id, "name": "Legacy BRAINBATTLE School", "code": "BB-SCH-LEGACY", "slug": "legacy-school", "features": "{}"})
     else:
@@ -66,15 +66,15 @@ def upgrade():
 
     for table in ("User", "Teacher", "SchoolClass", "Student", "Question", "Examination", "AuditLog", "SchoolSetting", "LiveCompetition", "SpeedChallenge"):
         add_nullable_column(table, "schoolId", sa.Column("schoolId", sa.String(), nullable=True))
-    bind.execute(sa.text('UPDATE "User" SET schoolId = :school_id WHERE schoolId IS NULL AND role != "SUPER_ADMIN"'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "Teacher" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "SchoolClass" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "Student" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "Question" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "Examination" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "SchoolSetting" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "LiveCompetition" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
-    bind.execute(sa.text('UPDATE "SpeedChallenge" SET schoolId = :school_id WHERE schoolId IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "User" SET "schoolId" = :school_id WHERE "schoolId" IS NULL AND role != \'SUPER_ADMIN\''), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "Teacher" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "SchoolClass" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "Student" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "Question" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "Examination" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "SchoolSetting" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "LiveCompetition" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
+    bind.execute(sa.text('UPDATE "SpeedChallenge" SET "schoolId" = :school_id WHERE "schoolId" IS NULL'), {"school_id": legacy_id})
 
 
 def downgrade():

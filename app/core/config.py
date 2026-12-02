@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,7 +8,7 @@ class Settings(BaseSettings):
     app_name: str = "BRAINBATTLE API"
     app_env: str = "development"
     api_v1_prefix: str = "/api/v1"
-    database_url: str = "sqlite:///./data/championship.db"
+    database_url: str = "sqlite:///./brainbattle.db"
     session_cookie_name: str = "sid"
     session_days: int = 7
     cookie_secure: bool = False
@@ -23,6 +24,14 @@ class Settings(BaseSettings):
     legacy_database_url: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @model_validator(mode="after")
+    def require_postgresql_in_production(self):
+        if self.app_env.lower() == "production" and not self.database_url.startswith(
+            ("postgres://", "postgresql://", "postgresql+psycopg://")
+        ):
+            raise ValueError("DATABASE_URL must point to PostgreSQL in production")
+        return self
 
     @property
     def cors_origin_list(self) -> list[str]:

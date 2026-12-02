@@ -16,7 +16,12 @@ def client():
     TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     Base.metadata.create_all(engine)
     with TestingSession() as db:
-        user = User(loginId="test-admin", passwordHash=hash_password("Strong-Test-Password-123"), role=Role.ADMIN)
+        user = User(
+            loginId="test-admin",
+            email="test-admin@example.test",
+            passwordHash=hash_password("Strong-Test-Password-123"),
+            role=Role.ADMIN,
+        )
         db.add(user); db.flush(); db.add(Administrator(userId=user.id, fullName="Test Administrator")); db.commit()
     def override_get_db():
         db = TestingSession()

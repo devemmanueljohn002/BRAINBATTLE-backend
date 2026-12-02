@@ -23,14 +23,14 @@ def upgrade():
         op.add_column("User", sa.Column("accountStatus", sa.String(length=20), nullable=False, server_default="ACTIVE"))
     if "updatedAt" not in user_columns:
         op.add_column("User", sa.Column("updatedAt", sa.DateTime(), nullable=True))
-        op.execute('UPDATE "User" SET updatedAt = CURRENT_TIMESTAMP')
+        op.execute('UPDATE "User" SET "updatedAt" = CURRENT_TIMESTAMP')
     if "ix_User_email" not in {index["name"] for index in inspector.get_indexes("User")}:
         op.create_index("ix_User_email", "User", ["email"], unique=True)
     if "classArm" not in student_columns:
         op.add_column("Student", sa.Column("classArm", sa.String(length=40), nullable=True))
     if "academicSession" not in student_columns:
         op.add_column("Student", sa.Column("academicSession", sa.String(length=32), nullable=True))
-    op.execute("UPDATE \"User\" SET accountStatus = CASE WHEN active THEN 'ACTIVE' ELSE 'SUSPENDED' END")
+    op.execute('UPDATE "User" SET "accountStatus" = CASE WHEN active THEN \'ACTIVE\' ELSE \'SUSPENDED\' END')
 
 
 def downgrade():

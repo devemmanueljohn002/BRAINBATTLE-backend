@@ -21,6 +21,14 @@ def test_production_vercel_origin_is_allowed_for_login(client):
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "https://brainbattle-beige.vercel.app"
 
+def test_admin_can_log_in_with_email(client):
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"loginId": "test-admin@example.test", "password": "Strong-Test-Password-123"},
+    )
+    assert response.status_code == 200
+    assert response.json()["role"] == "ADMIN"
+
 
 def test_admin_student_exam_workflow_and_answer_secrecy(client):
     login = client.post("/api/v1/auth/login", json={"loginId": "test-admin", "password": "Strong-Test-Password-123"})
